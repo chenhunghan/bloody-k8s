@@ -6,6 +6,8 @@ usage: patch.py TREE MAIN_GO
 Three things assume one command per process: the signal handler panics when it
 is set up twice, logging refuses a second configuration, and the program picks
 its command by name.
+
+One change to kine isn't about that: see below.
 """
 import sys
 from pathlib import Path
@@ -38,3 +40,21 @@ replace(logs,
 replace(main, "func main(){\n",
         'func main(){\nif filepath.Base(os.Args[0]) == "kube-one" && len(os.Args) == 2 {\n'
         "\tif err := one(os.Args[1]); err != nil { fmt.Fprintln(os.Stderr, err); os.Exit(1) }\n\treturn\n}\n")
+# kine answers a read that finds nothing with the revision of a moment later. A
+# watch from there never tells of a key made in between. Read again at that very
+# revision, and answer with it.
+kine = tree / "vendor/github.com/k3s-io/kine/pkg/logstructured"
+replace(kine / "logstructured.go",
+        "\trev, event, err := l.get(ctx, key, rangeEnd, limit, revision, false, keysOnly)\n\tif event == nil {\n",
+        "\trev, event, err := l.get(ctx, key, rangeEnd, limit, revision, false, keysOnly)\n"
+        "\tif err == nil && event == nil && revision == 0 {\n"
+        "\t\tif rev, err = l.log.CurrentRevision(ctx); err == nil {\n"
+        "\t\t\t_, event, err = l.get(ctx, key, rangeEnd, limit, rev, false, keysOnly)\n\t\t}\n\t}\n"
+        "\tif event == nil {\n")
+replace(kine / "logstructured.go",
+        "\t\tif rrev, rkvs, rerr := l.List(ctx, prefix, startKey, limit, rev, keysOnly); rerr == nil {\n\t\t\treturn rrev, rkvs, rerr\n",
+        "\t\tif _, rkvs, rerr := l.List(ctx, prefix, startKey, limit, rev, keysOnly); rerr == nil {\n\t\t\treturn rev, rkvs, rerr\n")
+# Of two writes at once the older one may end last. The revision stays the
+# newer's, or a read at it would be one of the future.
+replace(kine / "sqllog/sql.go", "\ts.currentRev.Store(rev)\n",
+        "\tfor old := s.currentRev.Load(); old < rev && !s.currentRev.CompareAndSwap(old, rev); old = s.currentRev.Load() {\n\t}\n")
