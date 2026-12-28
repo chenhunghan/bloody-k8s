@@ -27,14 +27,23 @@ It needs macOS 15 or later on Apple Silicon, and:
 - [Bend](https://bend-lang.com) 2.0.40 and a checkout of
   [bend-vmm](https://github.com/chenhunghan/bend-vmm) in `~/bend-vmm` (or
   `$BEND_VMM`) that has commit `fa4a6eb`
+- a checkout of [bend-vk8s](https://github.com/chenhunghan/bend-vk8s) in
+  `~/bend-vk8s` (or `$BEND_VK8S`), and `brew install squashfs`, to build
+  Kubernetes
 
 ```sh
+scripts/kube.sh               # once: Kubernetes as one process, out/node.img
 scripts/build.sh              # makes out/blood-k8s and the two programs beside it
 scripts/test.sh               # every check, then a real cluster; about a minute
 ```
 
-`out/blood-k8s` finds `bend-vmm` and `blood-k8s-init` in its own directory:
-keep the three together, and link to it from your `PATH`.
+`out/blood-k8s` finds `bend-vmm`, `blood-k8s-init` and `node.img` in its own
+directory: keep the four together, and link to it from your `PATH`.
+
+`scripts/kube.sh` builds Kubernetes inside a blood-k8s cluster, `kube-build`, in
+about four minutes, and in seconds after a change to `kube/`. The cluster itself
+runs the kernel and disks of the release, so the first build needs an
+`out/node.img` to boot with: copy the release's from `~/.blood-k8s/assets`.
 
 The first `create` downloads the guest's kernel and disks (about 75 MB) from a
 [bend-vk8s](https://github.com/chenhunghan/bend-vk8s) release and checks each
@@ -46,6 +55,7 @@ against a SHA-256 in `app/assets.blood`.
 |---|---|
 | `plan/` | Every decision, without side effects: the boot as a list of steps, each daemon's flags, the manifests, when to give memory back |
 | `guest/` | PID 1 in the VM: carries out the plan, restarts daemons, shuts down in order |
+| `kube/` | The program that runs Kubernetes' six daemons in one process |
 | `app/` | The `blood-k8s` command: downloads, the VM's life, your kubeconfig |
 
 [bend-vmm](https://github.com/chenhunghan/bend-vmm) runs the VM on
@@ -53,20 +63,21 @@ Hypervisor.framework and gives it a network without root.
 
 What keeps it small:
 
-- The control plane runs as plain processes. CoreDNS is the only pod, and it
+- The API server, controllers, scheduler, kubelet, kube-proxy and the network
+  policy controller are one process with one Go heap. CoreDNS is the only pod, and it
   runs a binary the node already has, so a new cluster pulls no image.
-- SQLite (through kine) in place of etcd; the scheduler and the controller
-  manager share a process; one binary holds all of Kubernetes.
+- SQLite (through kine) in place of etcd.
 - One node needs no overlay network, leader election or bootstrap tokens.
 - Memory the guest frees goes back to macOS. While the node is idle, PID 1
-  also shrinks the page cache. Freed disk blocks go back every ten minutes.
+  also shrinks the page cache to what the node reads back. Freed disk blocks go back every ten minutes.
 
 A cluster is a directory, `~/.blood-k8s/clusters/NAME`. `blood-k8s logs`
 prints the VM's console. A daemon's log is at
-`kubectl get --raw /api/v1/nodes/NAME/proxy/logs/kubelet.log`.
+`kubectl get --raw /api/v1/nodes/NAME/proxy/logs/kubernetes.log`.
 
 ## Know before you use it
 
+- When one part of Kubernetes crashes, all of it restarts, 5 seconds later.
 - Pods can reach services on your Mac's loopback, at 10.0.2.2. Don't run code
   you don't trust.
 - The certificates last a year and are renewed by a `start` more than half a
