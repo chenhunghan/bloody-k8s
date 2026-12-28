@@ -73,7 +73,7 @@ against a SHA-256 in `app/assets.blood`.
 |---|---|
 | `plan/` | Every decision, without side effects: the boot as a list of steps, each daemon's flags, the manifests, when to give memory back |
 | `guest/` | PID 1 in the VM: carries out the plan, restarts daemons, shuts down in order |
-| `kube/` | The program that runs Kubernetes' six daemons in one process |
+| `kube/` | The program that runs Kubernetes' seven daemons in one process |
 | `app/` | The `blood-k8s` command: downloads, the VM's life, your kubeconfig |
 
 [bend-vmm](https://github.com/chenhunghan/bend-vmm) runs the VM on
@@ -81,7 +81,7 @@ Hypervisor.framework and gives it a network without root.
 
 What keeps it small:
 
-- The API server, controllers, scheduler, kubelet, kube-proxy and the network
+- kine, the API server, controllers, scheduler, kubelet, kube-proxy and the network
   policy controller are one process with one Go heap. CoreDNS is the only pod, and it
   runs a binary the node already has, so a new cluster pulls no image.
 - SQLite (through kine) in place of etcd.
@@ -95,7 +95,7 @@ prints the VM's console. A daemon's log is at
 
 ## Know before you use it
 
-- When one part of Kubernetes crashes, all of it restarts, 5 seconds later.
+- When one part of Kubernetes crashes, all of it restarts. The pods keep running; the API is away for some ten seconds.
 - Pods can reach services on your Mac's loopback, at 10.0.2.2. Don't run code
   you don't trust.
 - The certificates last a year and are renewed by a `start` more than half a

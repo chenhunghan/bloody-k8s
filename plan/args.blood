@@ -1,12 +1,11 @@
 /// The command lines of the node's daemons.
 namespace plan
 
-pub fn kine_args() -> Vec<str> {
+/// Kubernetes' database: the socket it listens on, and the file.
+pub fn kine_flags() -> Vec<str> {
     [
-        "$BIN/kine"
-        "--endpoint=sqlite://$DATA/state.db?_journal=WAL&cache=shared&_busy_timeout=30000&_txlock=immediate"
-        "--metrics-bind-address=127.0.0.1:2381"
-        "--listen-address=unix://$DATA/kine.sock"
+        "unix://$DATA/kine.sock"
+        "sqlite://$DATA/state.db?_journal=WAL&cache=shared&_busy_timeout=30000&_txlock=immediate"
     ]
 }
 

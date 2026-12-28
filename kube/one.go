@@ -1,9 +1,9 @@
 package main
 
-// One process for the whole of Kubernetes on a node: the API server, the
-// controller manager, the scheduler, the kubelet, kube-proxy and kube-router.
-// Six Go programs hold six runtimes and six copies of every package's start-up
-// data; one holds one.
+// One process for the whole of Kubernetes on a node: kine (its database), the
+// API server, the controller manager, the scheduler, the kubelet, kube-proxy
+// and kube-router. Seven Go programs hold seven runtimes and seven copies of
+// every package's start-up data; one holds one.
 //
 // PID 1 runs it as `kube-one DIR`. A component starts once DIR has a file with
 // its name, one flag per line, so that PID 1 keeps the order of a boot. When a
@@ -18,10 +18,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cloudnativelabs/kube-router/v2/pkg/cmd"
 	"github.com/cloudnativelabs/kube-router/v2/pkg/options"
+	"github.com/k3s-io/kine/pkg/endpoint"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"k8s.io/apiserver/pkg/server"
@@ -51,6 +53,36 @@ func router(args []string) error {
 	return r.Run()
 }
 
+// The database outlives the API server, which writes to it to the end.
+var (
+	databaseContext, closeDatabase = context.WithCancel(context.Background())
+	database                       sync.WaitGroup
+)
+
+// kine takes the socket to listen on and the SQLite file, and otherwise has the
+// defaults of its own command.
+func kine(args []string) error {
+	if len(args) != 2 {
+		return errors.New("want a socket and a database")
+	}
+	_, err := endpoint.Listen(databaseContext, endpoint.Config{
+		WaitGroup:           &database,
+		Listener:            args[0],
+		Endpoint:            args[1],
+		NotifyInterval:      5 * time.Second,
+		EmulatedETCDVersion: "3.5.13",
+		CompactInterval:     5 * time.Minute,
+		CompactTimeout:      5 * time.Second,
+		CompactMinRetain:    1000,
+		CompactBatchSize:    1000,
+		PollBatchSize:       500,
+	})
+	if err == nil {
+		<-databaseContext.Done()
+	}
+	return err
+}
+
 // apiReady waits for the API server beside it: the others give up without one.
 func apiReady(ctx context.Context) {
 	client := http.Client{
@@ -77,12 +109,17 @@ type component struct {
 func one(dir string) error {
 	ctx := server.SetupSignalContext()
 	waiting := []component{
+		{"kine", false, kine},
 		{"kube-apiserver", false, func(a []string) error { return execute(apiserver.NewAPIServerCommand(), a) }},
 		{"kube-controller-manager", true, runControllers},
 		{"kubelet", false, func(a []string) error { return execute(kubelet.NewKubeletCommand(ctx), a) }},
 		{"kube-proxy", true, func(a []string) error { return execute(proxy.NewProxyCommand(), a) }},
 		{"kube-router", true, router},
 	}
+	defer func() {
+		closeDatabase()
+		database.Wait()
+	}()
 	ended := make(chan error, len(waiting))
 	api := false
 	for len(waiting) > 0 && ctx.Err() == nil {

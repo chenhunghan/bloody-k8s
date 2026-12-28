@@ -17,7 +17,7 @@ trap 'rm -rf "$work"' EXIT
 export KUBECONFIG="$work/kubeconfig"
 
 if [ ! -d "$home/clusters/kube-build" ]; then out/blood-k8s create kube-build --cpus 8 --memory 12288
-elif ! out/blood-k8s list | grep -q '^kube-build .*running'; then out/blood-k8s start kube-build; fi
+elif ! out/blood-k8s list | grep -q '^kube-build[[:space:]]*running'; then out/blood-k8s start kube-build; fi
 cp "$home/clusters/kube-build/kubeconfig.yaml" "$KUBECONFIG"
 kubectl apply -f - <<POD
 apiVersion: v1
@@ -37,7 +37,7 @@ git -C "$work/vk8s" archive -o "$work/in/repo.tar" "$commit" host scripts/guest 
 mkdir "$work/repo"
 tar -xf "$work/in/repo.tar" -C "$work/repo"
 (cd "$work/repo" && bend host/multicall.bend -o "$work/in/multicall.c")
-cp kube/one.go kube/patch.py kube/build.sh "$work/in/"
+cp kube/* "$work/in/"
 tar -C "$work/in" -cf - . | kubectl exec -i builder -- tar -C /w -xf -
 kubectl exec builder -- bash /w/build.sh /w
 

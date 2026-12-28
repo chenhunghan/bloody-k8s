@@ -163,10 +163,10 @@ pub fn boot(c: Cluster) -> Vec<Step> {
     steps.push(start("containerd", "128MiB", containerd_args()))
     steps.append_move(certificates(c))
     let api: Vec<Step> = [
-        start("kine", "128MiB", kine_args())
+        component("kine", kine_flags())
+        start("kubernetes", "1GiB", ["/run/kube-one", ONE])
         .WaitFile { path: "$DATA/kine.sock", seconds: 60 }
         component("kube-apiserver", apiserver_flags())
-        start("kubernetes", "1GiB", ["/run/kube-one", ONE])
         .WaitFile { path: CONTAINERD_SOCK, seconds: 60 }
         shell("""
             ctr="$BIN/ctr --address $CONTAINERD_SOCK -n k8s.io images"

@@ -7,7 +7,8 @@ pub bundle Host = { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, L
 struct Service {
     daemon: plan.Daemon
     pid: i32 = 0
-    /// When to start it again, once it has exited.
+    /// The earliest time to start it again: soon after a start that failed, at
+    /// once after a long life.
     due: u64 = 0
 }
 
@@ -90,10 +91,9 @@ fn Node.tend(mut n: Node) needs { Host } {
         for i in 0..n.services.len() {
             if n.services[i].pid != pid { continue }
             n.services[i].pid = 0
-            n.services[i].due = std.sys.Clock.now() + RESTART_DELAY
             if !n.stopping {
                 let name = n.services[i].daemon.name
-                say("$name exited (status $status), starting it again in 5 s: ${output([plan.BUSYBOX, "tail", "-n", "1", "/var/log/$name.log"]).trim()}")
+                say("$name exited (status $status), starting it again: ${output([plan.BUSYBOX, "tail", "-n", "1", "/var/log/$name.log"]).trim()}")
             }
         }
     }
@@ -295,7 +295,8 @@ pub fn Node.supervise(mut n: Node) needs { Host } {
             next_trim = now + 600 * SECOND
             if run([plan.BUSYBOX, "sh", "-c", plan.TIDY]) is .Some(why) { say(why) }
         }
-        let wait: u64 = 10_000
+        // Not longer, as nothing wakes PID 1 when a daemon exits.
+        let wait: u64 = 2000
         for s in n.services { if s.pid == 0 { wait = 1000 } }
         if n.rest(wait.to_i32()) { return }
     }

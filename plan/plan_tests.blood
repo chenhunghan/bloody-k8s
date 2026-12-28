@@ -39,7 +39,7 @@ test "the boot starts each daemon after what it needs" {
         if step is .Start { daemon } { order.push(daemon.name.clone()) }
         if step is .Write { path, .. } { if path.starts_with("/run/one/") { order.push(path[9..].clone()) } }
     }
-    assert order == ["containerd", "kine", "kube-apiserver", "kubernetes", "kube-controller-manager", "kubelet", "kube-proxy", "kube-router"]
+    assert order == ["containerd", "kine", "kubernetes", "kube-apiserver", "kube-controller-manager", "kubelet", "kube-proxy", "kube-router"]
 }
 
 test "pod traffic is let through only once policies are synced" {
