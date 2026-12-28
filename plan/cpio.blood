@@ -1,0 +1,25 @@
+/// Adds a file to an initramfs. The kernel unpacks archives that follow one
+/// another in turn, and a later file replaces an earlier one of its name.
+namespace plan
+
+fn pad(mut out: std.bytes.Bytes) { while out.len() % 4 != 0 { out.push_byte(0) } }
+
+fn entry(mut out: std.bytes.Bytes, inode: u64, mode: u64, name: str, data: [u8]) {
+    out.push_str("070701")
+    for field in [inode, mode, 0, 0, 1, 0, data.len(), 0, 0, 0, 0, name.len() + 1, 0] { out.push_hex(field, 8, .Lower) }
+    out.push_str(name)
+    out.push_byte(0)
+    pad(mut out)
+    out.push_bytes(data)
+    pad(mut out)
+}
+
+/// `initramfs`, in which the executable `name` now holds `program`.
+pub fn with_program(initramfs: [u8], name: str, program: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(initramfs.len() + program.len() + 1024)
+    out.push_bytes(initramfs)
+    pad(mut out)
+    entry(mut out, 1, 0o100755, name, program)
+    entry(mut out, 0, 0, "TRAILER!!!", [])
+    out.into_vec()
+}

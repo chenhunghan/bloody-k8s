@@ -1,0 +1,312 @@
+/// The configuration files the node's programs read.
+namespace plan
+
+/// kubeadm makes the certificates and kubeconfigs from this. Nothing else of
+/// kubeadm is used.
+pub fn kubeadm_config(c: Cluster) -> str {
+    """
+    apiVersion: kubeadm.k8s.io/v1beta4
+    kind: InitConfiguration
+    localAPIEndpoint:
+      advertiseAddress: $NODE_IP
+      bindPort: 6443
+    nodeRegistration:
+      name: ${c.name}
+    ---
+    apiVersion: kubeadm.k8s.io/v1beta4
+    kind: ClusterConfiguration
+    clusterName: ${c.name}
+    kubernetesVersion: $KUBERNETES
+    controlPlaneEndpoint: $NODE_IP:6443
+    certificatesDir: $PKI
+    networking:
+      serviceSubnet: $SERVICE_CIDR
+      podSubnet: $POD_CIDR
+      dnsDomain: cluster.local
+    apiServer:
+      certSANs:
+      - 127.0.0.1
+      - localhost
+      - $NODE_IP
+      - $GATEWAY
+      - ${c.name}
+
+    """
+}
+
+/// An image no container used for an hour goes: the disk gives its space back
+/// to the host, which kubelet's default (85 % of the disk used) never would.
+pub fn kubelet_config() -> str {
+    """
+    apiVersion: kubelet.config.k8s.io/v1beta1
+    kind: KubeletConfiguration
+    authentication:
+      anonymous:
+        enabled: false
+      webhook:
+        enabled: true
+      x509:
+        clientCAFile: $PKI/ca.crt
+    authorization:
+      mode: Webhook
+    cgroupDriver: cgroupfs
+    clusterDNS:
+    - $DNS_IP
+    clusterDomain: cluster.local
+    containerRuntimeEndpoint: unix://$CONTAINERD_SOCK
+    failSwapOn: false
+    resolvConf: /etc/resolv.conf
+    imageMaximumGCAge: 1h
+
+    """
+}
+
+/// containerd drops a layer's blob once it is unpacked, so the node keeps each
+/// layer once.
+pub fn containerd_config() -> str {
+    """
+    version = 3
+    root = "$DATA/containerd"
+    state = "/run/containerd"
+    [grpc]
+      address = "$CONTAINERD_SOCK"
+    [plugins.'io.containerd.cri.v1.images']
+      snapshotter = "overlayfs"
+      discard_unpacked_layers = true
+      use_local_image_pull = true
+      [plugins.'io.containerd.cri.v1.images'.pinned_images]
+        sandbox = "registry.k8s.io/pause:3.10.2"
+    [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc]
+      runtime_type = "io.containerd.runc.v2"
+      [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
+        SystemdCgroup = false
+        BinaryName = "$BIN/runc"
+    [plugins.'io.containerd.cri.v1.runtime'.cni]
+      bin_dirs = ["/opt/cni/bin"]
+      conf_dir = "/etc/cni/net.d"
+
+    """
+}
+
+/// One node needs no overlay network: a bridge is enough.
+pub fn cni_config() -> str {
+    """
+    {"cniVersion":"1.0.0","name":"blood-k8s","plugins":[
+    {"type":"bridge","bridge":"cni0","isGateway":true,"isDefaultGateway":true,"hairpinMode":true,
+    "ipam":{"type":"host-local","ranges":[[{"subnet":"$NODE_POD_CIDR"}]],"routes":[{"dst":"$POD_CIDR"}]}},
+    {"type":"portmap","capabilities":{"portMappings":true}}]}
+
+    """
+}
+
+/// iptables-restore input. Until kube-router has synced its policies once, no
+/// pod packet passes; pods reach the world under the node's address.
+pub fn firewall_closed() -> str {
+    """
+    *mangle
+    :BK-NETPOL-GATE - [0:0]
+    -A BK-NETPOL-GATE -s $POD_CIDR -j DROP
+    -A BK-NETPOL-GATE -d $POD_CIDR -j DROP
+    -I FORWARD 1 -j BK-NETPOL-GATE
+    -I INPUT 1 -j BK-NETPOL-GATE
+    COMMIT
+    *nat
+    -A POSTROUTING -s $NODE_POD_CIDR ! -d $POD_CIDR -o eth0 -j MASQUERADE
+    COMMIT
+
+    """
+}
+
+pub fn firewall_open() -> str { "*mangle\n:BK-NETPOL-GATE - [0:0]\nCOMMIT\n" }
+
+/// Whether kube-router has finished a full sync, from `iptables -S
+/// KUBE-ROUTER-FORWARD`. Only a full sync adds the jump to the tail chain.
+pub fn policies_synced(rules: str) -> bool {
+    for line in rules.split("\n") {
+        if line.starts_with("-A KUBE-ROUTER-FORWARD ") && line.contains("-j KUBE-NWPLCY-TAIL") { return true }
+    }
+    false
+}
+
+/// The objects a new cluster starts with. CoreDNS is a real pod, so network
+/// policies can select it, but it runs the node's own binary: nothing is
+/// pulled. The API server's endpoints are written once here instead of being
+/// renewed for ever by its lease reconciler.
+pub fn manifests() -> str {
+    """
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRoleBinding
+    metadata:
+      name: kubeadm:cluster-admins
+    roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cluster-admin}
+    subjects:
+    - {apiGroup: rbac.authorization.k8s.io, kind: Group, name: kubeadm:cluster-admins}
+    ---
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRoleBinding
+    metadata:
+      name: blood-k8s:apiserver-kubelet-client
+    roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: system:kubelet-api-admin}
+    subjects:
+    - {apiGroup: rbac.authorization.k8s.io, kind: User, name: kube-apiserver-kubelet-client}
+    ---
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRole
+    metadata:
+      name: blood-k8s:network-policy
+    rules:
+    - {apiGroups: [""], resources: [pods, namespaces, nodes, services], verbs: [get, list, watch]}
+    - {apiGroups: [networking.k8s.io], resources: [networkpolicies], verbs: [get, list, watch]}
+    - {apiGroups: [discovery.k8s.io], resources: [endpointslices], verbs: [get, list, watch]}
+    ---
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRoleBinding
+    metadata:
+      name: blood-k8s:network-policy
+    roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "blood-k8s:network-policy"}
+    subjects:
+    - {apiGroup: rbac.authorization.k8s.io, kind: Group, name: system:nodes}
+    ---
+    apiVersion: discovery.k8s.io/v1
+    kind: EndpointSlice
+    metadata:
+      name: kubernetes
+      namespace: default
+      labels: {kubernetes.io/service-name: kubernetes}
+    addressType: IPv4
+    endpoints:
+    - addresses: ["$NODE_IP"]
+      conditions: {ready: true}
+    ports:
+    - {name: https, port: 6443, protocol: TCP}
+    ---
+    apiVersion: v1
+    kind: Endpoints
+    metadata:
+      name: kubernetes
+      namespace: default
+      labels: {endpointslice.kubernetes.io/skip-mirror: "true"}
+    subsets:
+    - addresses: [{ip: "$NODE_IP"}]
+      ports: [{name: https, port: 6443, protocol: TCP}]
+    ---
+    apiVersion: v1
+    kind: ServiceAccount
+    metadata:
+      name: coredns
+      namespace: kube-system
+    ---
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRole
+    metadata:
+      name: system:coredns
+    rules:
+    - {apiGroups: [""], resources: [endpoints, services, pods, namespaces], verbs: [list, watch]}
+    - {apiGroups: [discovery.k8s.io], resources: [endpointslices], verbs: [list, watch]}
+    ---
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRoleBinding
+    metadata:
+      name: system:coredns
+    roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: system:coredns}
+    subjects:
+    - {kind: ServiceAccount, name: coredns, namespace: kube-system}
+    ---
+    apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: coredns
+      namespace: kube-system
+    data:
+      Corefile: |
+        .:1053 {
+            errors
+            health
+            ready
+            kubernetes cluster.local in-addr.arpa ip6.arpa {
+                pods insecure
+                fallthrough in-addr.arpa ip6.arpa
+            }
+            forward . /etc/resolv.conf
+            cache 30
+            loop
+            reload
+            loadbalance
+        }
+    ---
+    apiVersion: apps/v1
+    kind: Deployment
+    metadata:
+      name: coredns
+      namespace: kube-system
+      labels: {k8s-app: kube-dns}
+    spec:
+      replicas: 1
+      selector:
+        matchLabels: {k8s-app: kube-dns}
+      template:
+        metadata:
+          labels: {k8s-app: kube-dns}
+        spec:
+          serviceAccountName: coredns
+          priorityClassName: system-cluster-critical
+          dnsPolicy: Default
+          securityContext:
+            seccompProfile: {type: RuntimeDefault}
+          tolerations:
+          - {key: node.kubernetes.io/not-ready, operator: Exists}
+          containers:
+          - name: coredns
+            image: registry.k8s.io/pause:3.10.2
+            imagePullPolicy: Never
+            command: ["/coredns", "-conf", "/etc/coredns/Corefile"]
+            env:
+            - {name: GOGC, value: "50"}
+            - {name: GOMEMLIMIT, value: "64MiB"}
+            securityContext:
+              runAsNonRoot: true
+              runAsUser: 1001
+              runAsGroup: 1001
+              allowPrivilegeEscalation: false
+              capabilities: {drop: [ALL]}
+              readOnlyRootFilesystem: true
+            livenessProbe:
+              httpGet: {path: /health, port: 8080}
+              initialDelaySeconds: 60
+              periodSeconds: 30
+              timeoutSeconds: 5
+            readinessProbe:
+              httpGet: {path: /ready, port: 8181}
+              periodSeconds: 10
+            startupProbe:
+              httpGet: {path: /ready, port: 8181}
+              periodSeconds: 1
+              failureThreshold: 120
+            volumeMounts:
+            - {name: config, mountPath: /etc/coredns, readOnly: true}
+            - {name: program, mountPath: /coredns, readOnly: true}
+            - {name: loader, mountPath: /lib/ld-musl-aarch64.so.1, readOnly: true}
+            - {name: libs, mountPath: /usr/lib, readOnly: true}
+            - {name: ca, mountPath: /etc/ssl/certs/ca-certificates.crt, readOnly: true}
+          volumes:
+          - {name: config, configMap: {name: coredns}}
+          - {name: program, hostPath: {path: $BIN/kubelet, type: File}}
+          - {name: loader, hostPath: {path: /assets/guest/usr/lib/libc.so, type: File}}
+          - {name: libs, hostPath: {path: /assets/guest/usr/lib, type: Directory}}
+          - {name: ca, hostPath: {path: /assets/guest/etc/ssl/certs/ca-certificates.crt, type: File}}
+    ---
+    apiVersion: v1
+    kind: Service
+    metadata:
+      name: kube-dns
+      namespace: kube-system
+      labels: {k8s-app: kube-dns, kubernetes.io/cluster-service: "true", kubernetes.io/name: CoreDNS}
+    spec:
+      clusterIP: $DNS_IP
+      selector: {k8s-app: kube-dns}
+      ports:
+      - {name: dns, port: 53, targetPort: 1053, protocol: UDP}
+      - {name: dns-tcp, port: 53, targetPort: 1053, protocol: TCP}
+
+    """
+}

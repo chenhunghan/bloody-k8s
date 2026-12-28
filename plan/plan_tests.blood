@@ -1,0 +1,74 @@
+namespace plan
+
+fn example() -> Cluster { Cluster { name: "dev", port: 17443 } }
+
+test "the guest reads back the cluster the host named" {
+    assert from_command_line(command_line(example()))? == example()
+    assert (try from_command_line("console=ttyAMA0 quiet")) is .Err(_)
+}
+
+test "cluster names are safe everywhere they are used" {
+    check_name("dev-1")?
+    for bad in ["", "-a", "a-", "Dev", "a b", "a/b", "a.b", "a;b", "abcdefghijabcdefghijabcdefghijabcdefghijk"] { assert (try check_name(bad)) is .Err(_) }
+}
+
+test "the mailbox carries the kubeconfig, and an empty disk carries nothing" {
+    let disk: Vec<u8> = seal("apiVersion: v1\n")
+    for _ in 0..100 { disk.push(0) }
+    assert unseal(disk) == .Some("apiVersion: v1\n")
+    let blank: Vec<u8> = [0u8 for _ in 0..4096]
+    assert unseal(blank) is .None
+    assert unseal(seal("cut short").view_of()[0..15]) is .None
+}
+
+test "a program is appended as a newc archive" {
+    let old: Vec<u8> = [1, 2, 3]
+    let new = with_program(old, "sbin/x", b"hi")
+    assert new.len() % 4 == 0
+    assert std.bytes.to_str(new.view_of()[4..10])? == "070701"
+    // namesize, then the file's size.
+    assert std.bytes.to_str(new.view_of()[4 + 94..4 + 102])? == "00000007"
+    assert std.bytes.to_str(new.view_of()[4 + 54..4 + 62])? == "00000002"
+    // The name ends at 4 + 110 + 7, padded to 124.
+    assert std.bytes.to_str(new.view_of()[124..126])? == "hi"
+}
+
+test "the boot starts each daemon after what it needs" {
+    let order: Vec<str> = []
+    for step in boot(example()) { if step is .Start { daemon } { order.push(daemon.name.clone()) } }
+    assert order == ["containerd", "kine", "kube-apiserver", "kube-controller-manager", "kubelet", "kube-proxy", "kube-router"]
+}
+
+test "pod traffic is let through only once policies are synced" {
+    assert !policies_synced("-N KUBE-ROUTER-FORWARD\n")
+    assert policies_synced("-N KUBE-ROUTER-FORWARD\n-A KUBE-ROUTER-FORWARD -m comment -j KUBE-NWPLCY-TAIL\n")
+    let closed = false
+    for step in boot(example()) {
+        if step is .Run { args } { if args[args.len() - 1].contains("firewall-closed") { closed = true } }
+        if step is .Start { daemon } { if daemon.name == "kubelet" { assert closed } }
+    }
+}
+
+test "counters come from the kernel's files" {
+    let c = counters("cpu  10 0 20 70 0 0 0 0 5 5\ncpu0 1 1 1 1\n", "nr_free 1\nworkingset_refault_file 42\n", "MemFree: 5 kB\nActive(file):     100 kB\nInactive(file):   200 kB\n")
+    assert c == Counters { total: 100, idle: 70, refaults: 42, cache_kib: 300 }
+}
+
+test "only an idle node gives up page cache" {
+    let r = Reclaim {}
+    assert r.next(Counters { total: 1000, idle: 900, refaults: 0, cache_kib: 200000 }) == 0
+    assert r.next(Counters { total: 2000, idle: 1880, refaults: 0, cache_kib: 200000 }) == 200000 - 65536
+    // Half busy.
+    assert r.next(Counters { total: 3000, idle: 2380, refaults: 0, cache_kib: 200000 }) == 0
+    // Little to gain.
+    assert r.next(Counters { total: 4000, idle: 3380, refaults: 0, cache_kib: 70000 }) == 0
+}
+
+test "a node that reads its pages back is left alone for an hour" {
+    let r = Reclaim {}
+    let _ = r.next(Counters { total: 1000, idle: 1000, refaults: 0, cache_kib: 200000 })
+    assert r.next(Counters { total: 2000, idle: 2000, refaults: 5000, cache_kib: 200000 }) == 0
+    let quiet: u64 = 0
+    while r.next(Counters { total: 3000 + quiet * 1000, idle: 3000 + quiet * 1000, refaults: 5000, cache_kib: 200000 }) == 0 { quiet += 1 }
+    assert quiet == 119
+}

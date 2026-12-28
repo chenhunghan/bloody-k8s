@@ -1,0 +1,92 @@
+/// The system calls PID 1 makes itself.
+namespace guest
+
+@repr(C) @derive(Copy)
+pub struct PollFd { fd: i32, events: i16, revents: i16 }
+
+@repr(C) @derive(Copy)
+pub struct TimeSpec { seconds: i64, nanos: i64 }
+
+pub extern service Linux {
+    fn mount(source: std.ffi.CStr, target: std.ffi.CStr, fs: std.ffi.CStr, flags: u64, data: std.ffi.CStr) -> i32 fails { std.os.Errno } = "mount";
+    /// `finit_module`, which musl doesn't wrap.
+    fn load_module(number: i64, fd: i32, params: std.ffi.CStr, flags: i32) -> i64 fails { std.os.Errno } = "syscall";
+    fn clock_settime(number: i64, clock: i32, now: TimeSpec) -> i64 fails { std.os.Errno } = "syscall";
+    fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 = "waitpid";
+    fn reboot(how: i32) -> i32 = "reboot";
+    fn sync() = "sync";
+    fn kill(pid: i32, signal: i32) -> i32 = "kill";
+    fn read(fd: i32, mut into: [u8]) -> i64 = "read";
+    fn poll(mut fds: [PollFd], timeout: i32) -> i32 = "poll";
+}
+
+const FINIT_MODULE: i64 = 273
+const CLOCK_SETTIME: i64 = 112
+const NO_HANG: i32 = 1
+const POWER_OFF: i32 = 0x4321_fedc
+const SIGTERM: i32 = 15
+const SIGKILL: i32 = 9
+const POLL_IN: i16 = 1
+
+const MS_RDONLY: u64 = 1
+const MS_REMOUNT: u64 = 32
+
+/// `mount(2)`.
+pub fn attach(source: str, target: str, fs: str, flags: u64, data: str) needs { Linux } fails { std.os.Errno } {
+    provide { std.mem.Arena } {
+        let _ = Linux.mount(std.ffi.CStr.from_str(source) ?? c"", std.ffi.CStr.from_str(target) ?? c"", std.ffi.CStr.from_str(fs) ?? c"", flags, std.ffi.CStr.from_str(data) ?? c"")?
+    }
+}
+
+/// Splits mount options into the flags the kernel takes as bits and the rest,
+/// which goes to the file system.
+pub fn mount_options(options: str) -> (u64, str) {
+    let flags: u64 = 0
+    let rest: Vec<str> = []
+    for word in options.split(",") {
+        match word {
+            "" | "rw" => {}
+            "ro" => flags |= MS_RDONLY
+            "nosuid" => flags |= 2
+            "nodev" => flags |= 4
+            "noexec" => flags |= 8
+            _ => rest.push(word.clone())
+        }
+    }
+    (flags, std.text.join(rest, ","))
+}
+
+/// Whether these input events hold a press of the power button.
+pub fn has_power_press(events: [u8]) -> bool {
+    // struct input_event: a 16-byte time, then type, code and value.
+    let at: u64 = 0
+    while at + 24 <= events.len() {
+        let kind = std.bytes.load_u32_le(events, at + 16)
+        // EV_KEY, KEY_POWER, pressed.
+        if kind == (1 | 116 << 16) && std.bytes.load_u32_le(events, at + 20) == 1 { return true }
+        at += 24
+    }
+    false
+}
+
+test "mount flags are told from file system options" {
+    assert mount_options("nosuid,noexec,nodev") == (14, "")
+    assert mount_options("ro,lowerdir=/a:/b") == (1, "lowerdir=/a:/b")
+    assert mount_options("mode=1777,nosuid,nodev") == (6, "mode=1777")
+    assert mount_options("") == (0, "")
+}
+
+priv fn event(kind: u16, code: u16, value: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(16)
+    b.push_u16_le(kind)
+    b.push_u16_le(code)
+    b.push_u32_le(value)
+    b.into_vec()
+}
+
+test "only a press of the power key counts" {
+    assert has_power_press(event(1, 116, 1))
+    assert !has_power_press(event(1, 116, 0))
+    assert !has_power_press(event(1, 30, 1))
+    assert !has_power_press([])
+}

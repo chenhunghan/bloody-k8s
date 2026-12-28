@@ -1,0 +1,322 @@
+/// PID 1's work: carry out the boot plan, keep the daemons running, and shut
+/// the node down in order.
+namespace guest
+
+pub bundle Host = { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, Linux }
+
+struct Service {
+    daemon: plan.Daemon
+    pid: i32 = 0
+    /// When to start it again, once it has exited.
+    due: u64 = 0
+}
+
+pub struct Node {
+    cluster: plan.Cluster
+    services: Vec<Service> = []
+    /// The input devices, on which the host presses the power button.
+    buttons: Vec<PollFd> = []
+    stopping: bool = false
+}
+
+/// Why the boot ended early.
+pub enum Halt { PowerButton, Failed { why: str } }
+
+const SECOND: u64 = 1_000_000_000
+const RESTART_DELAY: u64 = 5 * SECOND
+/// One service's time to stop.
+const GRACE: u64 = 5 * SECOND
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("blood-k8s: $text") }
+
+fn environment(memory: str) -> Vec<str> {
+    let env: Vec<str> = ["PATH=${plan.BIN}:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/tmp"]
+    if !memory.is_empty() {
+        env.push("GOGC=50")
+        env.push("GOMEMLIMIT=$memory")
+    }
+    env
+}
+
+/// Runs a program to its end. Returns what went wrong, if anything.
+fn run(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.argv_command(args)
+    command.env = .Some(environment(""))
+    command.stdout = .Capture
+    command.timeout_ns = 300 * SECOND
+    match try std.sys.Process.run_status(command) {
+        .Err(e) => .Some("${args[0]}: ${e.kind.message()}")
+        .Ok(out) => {
+            if out.status is .Code { code } { if code == 0 { return .None } }
+            let how = if out.timed_out { "took too long" } else { "failed" }
+            .Some("${std.text.join(args, " ")} $how: ${out.stderr.trim()} ${out.stdout.trim()}")
+        }
+    }
+}
+
+fn launch(d: plan.Daemon) -> i32 needs { std.sys.Process, std.sys.Stdio } {
+    let command = std.sys.argv_command(d.args)
+    command.env = .Some(environment(d.memory))
+    let log = "/var/log/${d.name}.log"
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log, append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true }
+    match move (try std.sys.spawn_io(command, options)) {
+        .Err(e) => {
+            say("cannot start ${d.name}: ${e.kind.message()}")
+            0
+        }
+        .Ok(child) => match move child.detach() {
+            .Ok(pid) => pid.to_i32()
+            .Err(refused) => {
+                let std.sys.IoDetachError { child: left, .. } = move refused
+                left.abort()
+                0
+            }
+        }
+    }
+}
+
+/// Collects whatever has exited and restarts the services that were due.
+fn Node.tend(mut n: Node) needs { Host } {
+    let status: i32 = 0
+    loop {
+        let pid = Linux.waitpid(-1, mut status, NO_HANG)
+        if pid <= 0 { break }
+        for i in 0..n.services.len() {
+            if n.services[i].pid != pid { continue }
+            n.services[i].pid = 0
+            n.services[i].due = std.sys.Clock.now() + RESTART_DELAY
+            if !n.stopping { say("${n.services[i].daemon.name} exited (status $status), starting it again in 5 s") }
+        }
+    }
+    if n.stopping { return }
+    for i in 0..n.services.len() {
+        if n.services[i].pid != 0 || std.sys.Clock.now() < n.services[i].due { continue }
+        n.services[i].pid = launch(n.services[i].daemon)
+        n.services[i].due = std.sys.Clock.now() + RESTART_DELAY
+    }
+}
+
+/// Waits up to `ms`. Returns true at once if the power button is pressed.
+fn Node.rest(mut n: Node, ms: i32) -> bool needs { Host } {
+    if n.buttons.is_empty() {
+        std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+        return false
+    }
+    if Linux.poll(mut n.buttons.slice_mut(0, n.buttons.len()), ms) <= 0 { return false }
+    let pressed = false
+    for b in n.buttons {
+        if b.revents == 0 { continue }
+        let events: [u8; 1536] = [0; 1536]
+        let got = Linux.read(b.fd, mut events)
+        if got > 0 && has_power_press(events[0..got.to_u64()]) { pressed = true }
+    }
+    pressed
+}
+
+fn Node.find_buttons(mut n: Node) needs { Host } {
+    for entry in std.sys.Fs.list("/dev/input") ?? [] {
+        if !entry.name.starts_with("event") { continue }
+        // PID 1 keeps it for the life of the node.
+        if (try std.sys.Fs.open("/dev/input/${entry.name}", .ReadNonBlock)) is .Ok(fd) { n.buttons.push(PollFd { fd: std.os.into_raw(move fd), events: POLL_IN, revents: 0 }) }
+    }
+}
+
+/// Tries `ready` every `every` ms until it holds.
+fn Node.until(mut n: Node, what: str, seconds: u64, every: i32, ready: () -> bool) needs { Host } fails { Halt } {
+    let deadline = std.sys.Clock.now() + seconds * SECOND
+    while !ready() {
+        if std.sys.Clock.now() > deadline { fail Halt.Failed { why: "gave up waiting for $what" } }
+        if n.rest(every) { fail Halt.PowerButton }
+        n.tend()
+    }
+}
+
+fn load_modules(list: str) needs { Host } {
+    for path in (std.sys.Fs.read_text(list) ?? "").split("\n") {
+        if path.is_empty() { continue }
+        let problem: Option<str> = try {
+            let file = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move file)
+            let _ = Linux.load_module(FINIT_MODULE, file.borrow().raw_fd(), c"", 0)?
+            .None
+        } catch {
+            std.sys.IoError { kind, .. } => .Some(kind.message())
+            std.os.Errno { code } => if code == 17 { .None } else { .Some("error $code") }
+        }
+        if problem is .Some(why) { say("module $path: $why") }
+    }
+}
+
+fn write_file(path: str, text: str) needs { std.sys.Fs } fails { Halt } {
+    let result: Option<str> = try {
+        if path.starts_with("/proc/") || path.starts_with("/sys/") {
+            let file = std.sys.Fs.open(path, .WriteOnly)?
+            defer std.sys.Fs.close_quiet(move file)
+            std.sys.Fs.write_all(file, std.bytes.of_str(text))?
+        } else {
+            std.sys.Fs.make_dir_all((std.path.parent_view(path) ?? "/"))?
+            std.sys.Fs.write(path, std.bytes.of_str(text))?
+        }
+        .None
+    } catch { std.sys.IoError { kind, .. } => .Some(kind.message()) }
+    if result is .Some(why) { fail Halt.Failed { why: "cannot write $path: $why" } }
+}
+
+fn mount(fs: str, source: str, target: str, options: str) needs { Host } fails { Halt } {
+    let _ = try std.sys.Fs.make_dir_all(target)
+    let (flags, data) = mount_options(options)
+    match try attach(source, target, fs, flags, data) {
+        .Ok(_) => {}
+        // Stage 0 may have mounted it.
+        .Err(e) => if e.code != 16 { fail Halt.Failed { why: "cannot mount $target: error ${e.code}" } }
+    }
+}
+
+/// Leaves `text` where the host looks for it.
+fn publish(text: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let done = try {
+        let disk = std.sys.Fs.open(plan.MAILBOX_DISK, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move disk)
+        let _ = std.sys.Fs.write_at(disk, 0, plan.seal(text))?
+        std.sys.Fs.sync(disk, .Stable)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !done { say("cannot write to the mailbox disk") }
+    done
+}
+
+fn must(problem: Option<str>) fails { Halt } { if problem is .Some(why) { fail Halt.Failed { why: why.clone() } } }
+
+fn Node.carry_out(mut n: Node, step: plan.Step) needs { Host } fails { Halt } {
+    match step {
+        .Mount { fs, source, target, options } => mount(fs, source, target, options)?
+        .Modules { list } => {
+            load_modules(list)
+            n.find_buttons()
+        }
+        .Write { path, text } => write_file(path, text)?
+        .Run { args } => must(run(args))?
+        .Start { daemon } => n.services.push(Service { daemon: daemon.clone(), pid: launch(daemon) })
+        .WaitFile { path, seconds } => n.until(path, seconds, 50, { => std.sys.Fs.exists(path) ?? false })?
+        .WaitRun { args, seconds } => {
+            let last = ""
+            n.until(std.text.join(args, " "), seconds, 250, { =>
+                match run(args) {
+                    .None => true
+                    .Some(why) => { last = why; false }
+                }
+            }) catch {
+                Halt.PowerButton => fail Halt.PowerButton
+                Halt.Failed { .. } => fail Halt.Failed { why: last }
+            }
+        }
+        .OpenFirewall { seconds } => {
+            n.until("the network policies", seconds, 250, { => plan.policies_synced(output(["/usr/sbin/iptables", "-w", "-S", "KUBE-ROUTER-FORWARD"])) })?
+            must(run(["/usr/sbin/iptables-restore", "-w", "--noflush", "/run/firewall-open"]))?
+        }
+        .Publish { kubeconfig } => { let _ = publish(std.sys.Fs.read_text(kubeconfig) ?? "error: the kubeconfig is missing") }
+    }
+}
+
+/// What a program prints, or nothing if it fails.
+fn output(args: Vec<str>) -> str needs { std.sys.Process } {
+    let command = std.sys.argv_command(args)
+    command.env = .Some(environment(""))
+    command.stdout = .Capture
+    match try std.sys.Process.run_status(command) {
+        .Ok(out) => out.stdout
+        .Err(_) => ""
+    }
+}
+
+/// Boots the node. Returns true if the host pressed the power button meanwhile.
+pub fn Node.boot(mut n: Node) -> bool needs { Host } {
+    for step in plan.boot(n.cluster) {
+        let began = std.sys.Clock.now()
+        if step is .Start { daemon } { say("starting ${daemon.name}") }
+        let result = try n.carry_out(step)
+        let took = (std.sys.Clock.now() - began) / 1_000_000
+        if took > 1000 { say("that took $took ms") }
+        match result {
+            .Ok(_) => {}
+            .Err(.PowerButton) => return true
+            .Err(.Failed { why }) => {
+                say("boot failed: $why")
+                // Kept running, so that its logs can be read, once the host knows.
+                return !publish("error: $why")
+            }
+        }
+    }
+    say("ready after ${std.sys.Clock.now() / 1_000_000} ms")
+    false
+}
+
+/// The guest's clock stands still while the Mac sleeps. The RTC doesn't.
+fn set_clock() needs { Host } {
+    let rtc = std.text.parse_i64((std.sys.Fs.read_text("/sys/class/rtc/rtc0/since_epoch") ?? "").trim()) ?? 0
+    let now = std.sys.Clock.wall().ns / 1_000_000_000
+    if rtc > 0 && (rtc > now + 2 || rtc < now - 2) { let _ = try Linux.clock_settime(CLOCK_SETTIME, 0, TimeSpec { seconds: rtc, nanos: 0 }) }
+}
+
+fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+/// Keeps the node running until the power button is pressed.
+pub fn Node.supervise(mut n: Node) needs { Host } {
+    let reclaim = plan.Reclaim {}
+    let next_reclaim: u64 = 0
+    let next_trim = std.sys.Clock.now() + 60 * SECOND
+    loop {
+        n.tend()
+        set_clock()
+        let now = std.sys.Clock.now()
+        if now >= next_reclaim {
+            next_reclaim = now + plan.RECLAIM_SECONDS * SECOND
+            let kib = reclaim.next(plan.counters(read("/proc/stat"), read("/proc/vmstat"), read("/proc/meminfo")))
+            if kib > 0 { let _ = try write_file("/sys/fs/cgroup/memory.reclaim", "${kib}K swappiness=0") }
+        }
+        if now >= next_trim {
+            next_trim = now + 600 * SECOND
+            if run([plan.BUSYBOX, "sh", "-c", plan.TIDY]) is .Some(why) { say(why) }
+        }
+        let wait: u64 = 10_000
+        for s in n.services { if s.pid == 0 { wait = 1000 } }
+        if n.rest(wait.to_i32()) { return }
+    }
+}
+
+/// Whether `n` has nothing left of service `i`, waiting up to `GRACE`.
+fn Node.ends(mut n: Node, i: u64) -> bool needs { Host } {
+    let deadline = std.sys.Clock.now() + GRACE
+    while n.services[i].pid != 0 {
+        if std.sys.Clock.now() > deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+        n.tend()
+    }
+    true
+}
+
+/// Stops the services, last started first, then every container, and powers
+/// the machine off with its disk clean.
+pub fn Node.shut_down(mut n: Node) needs { Host } {
+    say("stopping")
+    n.stopping = true
+    for back in 1..n.services.len() + 1 {
+        let i = n.services.len() - back
+        let pid = n.services[i].pid
+        if pid == 0 { continue }
+        let _ = Linux.kill(pid, SIGTERM)
+        if !n.ends(i) { let _ = Linux.kill(pid, SIGKILL) }
+    }
+    let _ = Linux.kill(-1, SIGTERM)
+    let status: i32 = 0
+    for _ in 0..100 {
+        // -1: no children are left.
+        if Linux.waitpid(-1, mut status, NO_HANG) < 0 { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let _ = Linux.kill(-1, SIGKILL)
+    std.sys.Clock.sleep(std.time.millis(50))
+    Linux.sync()
+    let _ = try attach("", plan.DATA, "", MS_REMOUNT | MS_RDONLY, "")
+    let _ = Linux.reboot(POWER_OFF)
+}

@@ -1,0 +1,141 @@
+/// The `blood-k8s` command.
+namespace app
+
+const HELP: str = """
+    blood-k8s: a small Kubernetes in one microVM
+
+      blood-k8s create [NAME] [--cpus 2] [--memory 2048] [--port PORT]
+                       [--publish HOST:NODEPORT]...
+      blood-k8s start | stop | delete [NAME]
+      blood-k8s list
+      blood-k8s kubeconfig [NAME]     print the path of its kubeconfig
+      blood-k8s logs [NAME]           print the VM's console
+
+    NAME is dev by default. --memory is in MiB.
+
+    """
+
+fn number(text: str, what: str, low: u64, high: u64) -> u64 fails { Problem } {
+    let n = std.text.parse_u64(text) ?? high + 1
+    if n < low || n > high { fail Problem { why: "$what is a number from $low to $high" } }
+    n
+}
+
+fn check_publish(text: str) fails { Problem } {
+    let ends = text.split(":")
+    if ends.len() != 2 { fail Problem { why: "--publish takes HOST_PORT:NODE_PORT" } }
+    for e in ends { let _ = number(e, "a published port", 1, 65535)? }
+}
+
+/// Reads the arguments after the command. A port of 0 means any.
+pub fn parse(args: Vec<str>) -> Settings fails { Problem } {
+    let s = Settings { name: "", port: 0 }
+    let at: u64 = 0
+    while at < args.len() {
+        let word = args[at]
+        at += 1
+        if !word.starts_with("-") {
+            if !s.name.is_empty() { fail Problem { why: "one cluster at a time, not also $word" } }
+            s.name = word.clone()
+            continue
+        }
+        if at == args.len() { fail Problem { why: "$word needs a value" } }
+        let value = args[at]
+        at += 1
+        match word {
+            "--cpus" => s.cpus = number(value, "--cpus", 1, 32)?
+            "--memory" => s.memory = number(value, "--memory", 1024, 65536)?
+            "--port" => s.port = number(value, "--port", 1024, 65535)?
+            "--publish" => {
+                check_publish(value)?
+                s.publish.push(value.clone())
+            }
+            _ => fail Problem { why: "there is no option $word" }
+        }
+    }
+    if s.name.is_empty() { s.name = "dev" }
+    s
+}
+
+fn print(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str(text))? }
+
+/// Starts the cluster and tells the user how to reach it.
+fn bring_up(name: str, switch: bool) needs { Host } fails { Problem, std.sys.IoError } {
+    start(name)?
+    if add_context(name, switch)? {
+        say("kubectl --context ${context(name)} get nodes")
+    } else {
+        say("kubectl --kubeconfig ${directory(name)?}/kubeconfig.yaml get nodes")
+    }
+}
+
+fn command(args: Vec<str>) needs { Host } fails { Problem, std.sys.IoError } {
+    let what = if args.is_empty() { "help" } else { args[0].clone() }
+    let rest: Vec<str> = [a.clone() for a in args.view_of()[std.num.min(1, args.len())..]]
+    if what == "help" || what == "--help" || what == "-h" { return print(HELP)? }
+    let s = parse(rest)?
+    if what != "create" && s != (Settings { name: s.name.clone(), port: 0 }) { fail Problem { why: "only create takes options" } }
+    match what {
+        "create" => {
+            if s.port == 0 { s.port = pick_port()? }
+            create(s)?
+            bring_up(s.name, true)?
+        }
+        "start" => bring_up(s.name, false)?
+        "stop" => stop(s.name)?
+        "delete" => {
+            delete(s.name)?
+            remove_context(s.name)?
+            say("${s.name} is gone")
+        }
+        "list" => {
+            for name in names()? {
+                let c = load(name)?
+                print("$name\t${if is_running(name) { "running" } else { "stopped" }}\thttps://127.0.0.1:${c.port}\t${c.cpus} CPUs\t${c.memory} MiB\n")?
+            }
+        }
+        "kubeconfig" => {
+            let _ = load(s.name)?
+            print("${directory(s.name)?}/kubeconfig.yaml\n")?
+        }
+        "logs" => {
+            let _ = load(s.name)?
+            std.sys.Stdio.write_out(std.sys.Fs.read("${directory(s.name)?}/console.log")?)?
+        }
+        _ => fail Problem { why: "there is no command $what: see blood-k8s help" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            command(args)?
+            0
+        } catch {
+            Problem { why } => {
+                say("blood-k8s: $why")
+                1
+            }
+            std.sys.IoError { kind, path } => {
+                say("blood-k8s: $path: ${kind.message()}")
+                1
+            }
+        }
+    }
+}
+
+test "the command line fills in the settings" {
+    assert parse([])? == Settings { name: "dev", port: 0 }
+    let s = parse(["web", "--cpus", "4", "--memory", "4096", "--port", "20000", "--publish", "8080:30080"])?
+    assert s == Settings { name: "web", port: 20000, cpus: 4, memory: 4096, publish: ["8080:30080"] }
+}
+
+test "mistakes on the command line are refused" {
+    assert (try parse(["a", "b"])) is .Err(_)
+    assert (try parse(["--cpus"])) is .Err(_)
+    assert (try parse(["--cpus", "0"])) is .Err(_)
+    assert (try parse(["--memory", "lots"])) is .Err(_)
+    assert (try parse(["--publish", "80"])) is .Err(_)
+    assert (try parse(["--colour", "red"])) is .Err(_)
+}

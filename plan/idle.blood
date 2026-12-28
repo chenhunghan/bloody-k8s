@@ -1,0 +1,73 @@
+/// Giving memory back while the node is idle.
+///
+/// The VMM returns whatever memory the guest reports as free, but the page
+/// cache counts as used: after an image pull it would hold hundreds of MiB of
+/// the host's memory for good. So PID 1 shrinks the cache, though only while
+/// the node is idle, never below a floor, and not while the node keeps reading
+/// the same pages back.
+namespace plan
+
+/// How often `Reclaim.next` wants to be asked.
+pub const RECLAIM_SECONDS: u64 = 30
+const BUSY_PERCENT: u64 = 10
+const KEEP_KIB: u64 = 65536
+const WORTHWHILE_KIB: u64 = 16384
+/// 10 MiB of pages.
+const MAX_REFAULTS: u64 = 2560
+/// An hour of not trying.
+const BACK_OFF: u64 = 120
+
+/// What the kernel counts, all growing except `cache_kib`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Counters { total: u64 = 0, idle: u64 = 0, refaults: u64 = 0, cache_kib: u64 = 0 }
+
+@derive(Copy, std.Eq, std.Show)
+pub struct Reclaim { last: Option<Counters> = .None, back_off: u64 = 0 }
+
+/// The second word of the line that starts with `key`, or 0.
+fn field(text: str, key: str) -> u64 {
+    for line in text.split("\n") {
+        if line.starts_with(key) {
+            let words = line.clone().split_whitespace()
+            if words.len() > 1 { return std.text.parse_u64(words[1]) ?? 0 }
+        }
+    }
+    0
+}
+
+/// From the texts of /proc/stat, /proc/vmstat and /proc/meminfo.
+pub fn counters(stat: str, vmstat: str, meminfo: str) -> Counters {
+    let total: u64 = 0
+    let idle: u64 = 0
+    for line in stat.split("\n") {
+        if !line.starts_with("cpu ") { continue }
+        let at: u64 = 0
+        for word in line.clone().split_whitespace() {
+            if word == "cpu" { continue }
+            let ticks = std.text.parse_u64(word) ?? 0
+            // Guest time, the last two, is part of user time already.
+            if at < 8 { total += ticks }
+            if at == 3 { idle = ticks }
+            at += 1
+        }
+    }
+    let cache = field(meminfo, "Active(file):") + field(meminfo, "Inactive(file):")
+    Counters { total, idle, refaults: field(vmstat, "workingset_refault_file "), cache_kib: cache }
+}
+
+/// How many KiB of page cache to give up now.
+pub fn Reclaim.next(mut r: Reclaim, now: Counters) -> u64 {
+    let before = r.last
+    r.last = .Some(now)
+    let .Some(then) = before else { return 0 }
+    if now.refaults > then.refaults + MAX_REFAULTS { r.back_off = BACK_OFF }
+    if r.back_off > 0 {
+        r.back_off -= 1
+        return 0
+    }
+    if now.total <= then.total || now.idle < then.idle { return 0 }
+    let all = now.total - then.total
+    let rested = std.num.min(now.idle - then.idle, all)
+    if (all - rested) * 100 >= all * BUSY_PERCENT { return 0 }
+    if now.cache_kib < KEEP_KIB + WORTHWHILE_KIB { 0 } else { now.cache_kib - KEEP_KIB }
+}

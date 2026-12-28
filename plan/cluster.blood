@@ -1,0 +1,63 @@
+/// What a cluster is, and the addresses and paths every part of it agrees on.
+namespace plan
+
+/// Kubernetes in the pinned guest assets.
+pub const KUBERNETES: str = "v1.36.6"
+
+/// The one node's address behind the VMM's user-mode NAT.
+pub const NODE_IP: str = "10.0.2.15"
+pub const GATEWAY: str = "10.0.2.2"
+pub const RESOLVER: str = "10.0.2.3"
+
+pub const SERVICE_CIDR: str = "10.96.0.0/16"
+pub const DNS_IP: str = "10.96.0.10"
+pub const POD_CIDR: str = "10.244.0.0/16"
+/// The range the controller manager gives the first, and only, node.
+pub const NODE_POD_CIDR: str = "10.244.0.0/24"
+
+/// The data disk: everything that outlives a restart.
+pub const DATA: str = "/var/lib/blood-k8s"
+pub const PKI: str = "/var/lib/blood-k8s/pki"
+/// Kubernetes' programs, an overlay of the read-only asset disks.
+pub const BIN: str = "/opt/k8s"
+pub const CONTAINERD_SOCK: str = "/run/containerd/containerd.sock"
+
+/// The disk that carries the kubeconfig out to the host.
+pub const MAILBOX_DISK: str = "/dev/vde"
+
+@derive(std.Eq, std.Show)
+pub struct Cluster {
+    pub name: str
+    /// The port on the host's loopback that reaches the API server.
+    pub port: u64
+}
+
+pub struct BadName { why: str }
+
+/// A name that is safe as a DNS label, a file name and a kernel argument.
+pub fn check_name(name: str) fails { BadName } {
+    if name.is_empty() || name.len() > 40 { fail BadName { why: "a cluster name has 1 to 40 characters" } }
+    for b in std.bytes.of_str(name) {
+        let ok = b >= 'a' && b <= 'z' || b >= '0' && b <= '9' || b == '-'
+        if !ok { fail BadName { why: "a cluster name has only a-z, 0-9 and -" } }
+    }
+    if name.starts_with("-") || name.ends_with("-") { fail BadName { why: "a cluster name starts and ends with a letter or digit" } }
+}
+
+/// How the host tells the guest which cluster it is.
+pub fn command_line(c: Cluster) -> str {
+    "console=ttyAMA0 quiet panic=5 bk.name=${c.name} bk.port=${c.port}"
+}
+
+/// Reads back what `command_line` wrote.
+pub fn from_command_line(line: str) -> Cluster fails { BadName } {
+    let name = ""
+    let port: u64 = 0
+    for word in line.trim().split(" ") {
+        if word.starts_with("bk.name=") { name = word[8..].clone() }
+        if word.starts_with("bk.port=") { port = std.text.parse_u64(word[8..]) ?? 0 }
+    }
+    check_name(name)?
+    if port == 0 || port > 65535 { fail BadName { why: "the kernel command line has no API port" } }
+    Cluster { name, port }
+}

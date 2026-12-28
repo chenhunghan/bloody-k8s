@@ -1,0 +1,216 @@
+/// A cluster on this Mac: one VM, and a directory that holds all of it.
+namespace app
+
+pub struct Problem { why: str }
+
+pub bundle Host = { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Unix }
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// Runs a program and returns what it printed.
+fn run(args: Vec<str>) -> str needs { std.sys.Process } fails { Problem } {
+    let command = std.sys.argv_command(args)
+    command.stdout = .Capture
+    let out = std.sys.Process.run_status(command) catch { std.sys.IoError { kind, .. } => fail Problem { why: "${args[0]}: ${kind.message()}" } }
+    if out.status is .Code { code } { if code == 0 { return out.stdout } }
+    fail Problem { why: "${args[0]} failed: ${out.stderr.trim()}" }
+}
+
+/// What the user chose, kept as cluster.json.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Settings {
+    pub name: str
+    pub port: u64
+    pub cpus: u64 = 2
+    pub memory: u64 = 2048
+    /// More forwards from the host's loopback, as "HOST:GUEST".
+    pub publish: Vec<str> = []
+}
+
+fn home() -> str needs { std.sys.Env } fails { Problem } {
+    if std.sys.Env.var_non_empty("BLOOD_K8S_HOME") is .Some(dir) { return dir.clone() }
+    let .Some(user) = std.sys.Env.var_non_empty("HOME") else { fail Problem { why: "HOME is not set" } }
+    "$user/.blood-k8s"
+}
+
+fn directory(name: str) -> str needs { std.sys.Env } fails { Problem } {
+    if (try plan.check_name(name)) is .Err(e) { fail Problem { why: e.why.clone() } }
+    "${home()?}/clusters/$name"
+}
+
+fn load(name: str) -> Settings needs { std.sys.Fs, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let path = "${directory(name)?}/cluster.json"
+    if !std.sys.Fs.exists(path)? { fail Problem { why: "there is no cluster named $name" } }
+    let text = std.sys.Fs.read_text(path) ?? ""
+    std.json.decode<Settings>(text) ?? fail Problem { why: "$path is damaged" }
+}
+
+/// Sends the VMM a command. `.None` means that it isn't running.
+fn ask(name: str, command: str) -> Option<str> needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+    try {
+        let socket = std.sys.Unix.connect("${directory(name)?}/ctl.sock")?
+        defer std.sys.Net.close_quiet(move socket)
+        std.sys.Net.send(socket, std.bytes.of_str("$command\n"))?
+        let answer = std.bytes.Bytes.new()
+        while answer.is_empty() || answer.view_of()[answer.len() - 1] != '\n' { if std.sys.Net.recv_upto(socket, mut answer, 65536)? == 0 { break } }
+        .Some(std.bytes.to_str(answer.view_of()) ?? "")
+    } catch {
+        Problem { .. } => .None
+        std.sys.IoError { .. } => .None
+    }
+}
+
+fn is_running(name: str) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net } { ask(name, "status") is .Some(_) }
+
+fn is_free(port: u64) -> bool needs { std.sys.Net } {
+    match move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions {})) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+fn names() -> Vec<str> needs { std.sys.Fs, std.sys.Env } fails { Problem, std.sys.IoError } {
+    let dir = "${home()?}/clusters"
+    let found: Vec<str> = []
+    if !std.sys.Fs.exists(dir)? { return found }
+    for entry in std.sys.Fs.list(dir)? { if std.sys.Fs.exists("$dir/${entry.name}/cluster.json")? { found.push(entry.name.clone()) } }
+    found.sort()
+    found
+}
+
+/// The first port from 17443 that no cluster has and nothing listens on.
+fn pick_port() -> u64 needs { Host } fails { Problem, std.sys.IoError } {
+    let taken: Vec<u64> = []
+    for name in names()? { taken.push(load(name)?.port) }
+    for port in 17443..17543 { if !taken.contains(port) && is_free(port) { return port } }
+    fail Problem { why: "ports 17443 to 17542 are all taken: choose one with --port" }
+}
+
+/// The directory of this program, where the VMM and the guest's PID 1 are too.
+fn programs() -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+    std.path.parent(path) ?? "."
+}
+
+pub fn vmm_args(s: Settings, dir: str, assets: str, initramfs: str) -> Vec<str> {
+    let forwards = "127.0.0.1:${s.port}:6443"
+    for p in s.publish { forwards.push(",127.0.0.1:$p") }
+    [
+        "--kernel", "$assets/Image"
+        "--initrd", initramfs.clone()
+        // The guest caches the shared disks, so macOS need not.
+        "--disk", "$assets/base.img:ro:nocache,$dir/data.img,$assets/node.img:ro:nocache,$assets/control-plane.img:ro:nocache,$dir/mailbox.img"
+        "--console-log", "$dir/console.log,max=8M,keep=1"
+        "--mem", "${s.memory}"
+        "--cpus", "${s.cpus}"
+        "--forward", forwards
+        "--control", "$dir/ctl.sock"
+        "--balloon", "free-page-reporting"
+        "--cmdline", plan.command_line(plan.Cluster { name: s.name.clone(), port: s.port })
+    ]
+}
+
+const SECOND: u64 = 1_000_000_000
+
+fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+/// Starts the VM and returns once the cluster is ready.
+pub fn start(name: str) needs { Host } fails { Problem, std.sys.IoError } {
+    let s = load(name)?
+    let dir = directory(name)?
+    if is_running(name) { fail Problem { why: "$name is running already" } }
+    if !is_free(s.port) { fail Problem { why: "port ${s.port} is in use" } }
+    let began = std.sys.Clock.now()
+    let shared = assets(home()?)?
+    let bin = programs()?
+    let initrd = initramfs(shared, "$bin/blood-k8s-init")?
+    let blank: Vec<u8> = [0u8 for _ in 0..plan.MAILBOX_SIZE]
+    std.sys.Fs.write("$dir/mailbox.img", blank)?
+    let args: Vec<str> = ["$bin/bend-vmm"]
+    args.append_move(vmm_args(s, dir, shared, initrd))
+    let log = "$dir/vmm.log"
+    std.sys.Fs.write(log, [])?
+    say("starting $name")
+    let vmm = std.sys.spawn_io(std.sys.argv_command(args), std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log, append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true })?
+    let config: Result<str, Problem> = try await_kubeconfig(name, dir, mut vmm)
+    // The VM outlives this command either way, so a failed boot can be looked into.
+    match move vmm.detach() {
+        .Ok(_) => {}
+        .Err(refused) => {
+            let std.sys.IoDetachError { child, .. } = move refused
+            child.abort()
+            fail Problem { why: "cannot leave the VM running" }
+        }
+    }
+    let text = config?
+    std.sys.Fs.write_atomic("$dir/kubeconfig.yaml", std.bytes.of_str(text))?
+    say("$name is ready after ${(std.sys.Clock.now() - began) / (SECOND / 10)} tenths of a second")
+}
+
+/// Waits until the guest has left its kubeconfig on the mailbox disk.
+fn await_kubeconfig(name: str, dir: str, mut vmm: std.sys.IoChild) -> str needs { Host } fails { Problem } {
+    let deadline = std.sys.Clock.now() + 600 * SECOND
+    while std.sys.Clock.now() < deadline {
+        pause(100)
+        if (try vmm.try_wait()) is .Ok(.Some(_)) { fail Problem { why: "the VM ended: see $dir/vmm.log and $dir/console.log" } }
+        let disk = std.sys.Fs.read("$dir/mailbox.img") ?? []
+        if plan.unseal(disk) is .Some(text) {
+            if text.starts_with("error: ") { fail Problem { why: "$name did not start: ${text[7..]}" } }
+            return text.clone()
+        }
+    }
+    fail Problem { why: "$name is not ready after 10 minutes: see $dir/console.log" }
+}
+
+/// Shuts the VM down, cleanly if it lets us.
+pub fn stop(name: str) needs { Host } fails { Problem, std.sys.IoError } {
+    let _ = load(name)?
+    if ask(name, "powerdown") is .None { return }
+    say("stopping $name")
+    let deadline = std.sys.Clock.now() + 60 * SECOND
+    while is_running(name) {
+        if std.sys.Clock.now() > deadline {
+            say("$name did not shut down in a minute: turning it off")
+            let _ = ask(name, "quit")
+            pause(1000)
+            if is_running(name) { fail Problem { why: "cannot stop $name" } }
+            return
+        }
+        pause(100)
+    }
+}
+
+/// Makes a cluster's directory. Starting it is up to `start`.
+pub fn create(s: Settings) needs { Host } fails { Problem, std.sys.IoError } {
+    let dir = directory(s.name)?
+    if std.sys.Fs.exists(dir)? { fail Problem { why: "there is already a cluster named ${s.name}" } }
+    let root = home()?
+    if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root, 0o700)? }
+    let shared = assets(root)?
+    std.sys.Fs.make_dir_all(dir)?
+    // A copy-on-write clone.
+    let _ = run(["/bin/cp", "-c", "$shared/data.img", "$dir/data.img"])?
+    std.sys.Fs.write_atomic("$dir/cluster.json", std.bytes.of_str(std.json.encode(s)))?
+}
+
+pub fn delete(name: str) needs { Host } fails { Problem, std.sys.IoError } {
+    let dir = directory(name)?
+    if !std.sys.Fs.exists(dir)? { fail Problem { why: "there is no cluster named $name" } }
+    if std.sys.Fs.exists("$dir/cluster.json")? { stop(name)? }
+    std.sys.Fs.remove_tree(dir)?
+}
+
+test "the VMM is told everything the cluster needs" {
+    let args = vmm_args(Settings { name: "dev", port: 17443, publish: ["8080:30080"] }, "/c", "/a", "/i")
+    assert args.contains("127.0.0.1:17443:6443,127.0.0.1:8080:30080")
+    assert args.contains("console=ttyAMA0 quiet panic=5 bk.name=dev bk.port=17443")
+    assert args.len() % 2 == 0
+}
+
+test "settings survive being written down" {
+    let s = Settings { name: "dev", port: 17443, cpus: 4, publish: ["8080:30080"] }
+    assert std.json.decode<Settings>(std.json.encode(s))? == s
+}

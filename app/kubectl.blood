@@ -1,0 +1,40 @@
+/// Keeps the user's kubeconfig in step, through their own kubectl.
+namespace app
+
+fn context(name: str) -> str { "blood-k8s-$name" }
+
+/// The kubeconfig that kubectl writes to.
+fn user_kubeconfig() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${std.sys.Env.var_non_empty("HOME") ?? ""}/.kube/config"
+    if std.sys.Env.var_non_empty("KUBECONFIG") is .Some(list) { path = (list.split(":").get(0) ?? path).clone() }
+    if std.sys.Fs.exists(path)? { std.sys.Fs.resolve(path)? } else { path }
+}
+
+/// Adds the cluster to the user's kubeconfig, and makes it the current one if
+/// `switch`. Returns false without kubectl.
+fn add_context(name: str, switch: bool) -> bool needs { Host } fails { Problem, std.sys.IoError } {
+    if (try run(["/usr/bin/which", "kubectl"])) is .Err(_) { return false }
+    let target = user_kubeconfig()?
+    std.sys.Fs.make_dir_all(std.path.parent(target) ?? "/")?
+    // Of two entries with one name kubectl keeps the first file's.
+    let merge = """
+        set -eu; umask 077; tmp="$$2.blood-k8s.$$$$"; trap 'rm -f "$$tmp"' EXIT
+        was=$$(KUBECONFIG="$$2" kubectl config current-context 2>/dev/null || true)
+        KUBECONFIG="$$1:$$2" kubectl config view --flatten > "$$tmp"
+        if [ "$$3" = keep ] && [ -n "$$was" ]; then KUBECONFIG="$$tmp" kubectl config use-context "$$was" >/dev/null; fi
+        mv "$$tmp" "$$2"
+        """
+    let _ = run(["/bin/sh", "-c", merge, "sh", "${directory(name)?}/kubeconfig.yaml", target, if switch { "switch" } else { "keep" }])?
+    true
+}
+
+fn remove_context(name: str) needs { Host } fails { std.sys.IoError } {
+    let target = user_kubeconfig()?
+    if !std.sys.Fs.exists(target)? { return }
+    let forget = """
+        c=$$2; export KUBECONFIG="$$1"
+        [ "$$(kubectl config current-context 2>/dev/null)" != "$$c" ] || kubectl config unset current-context
+        for what in contexts clusters users; do kubectl config unset "$$what.$$c"; done
+        """
+    let _ = try run(["/bin/sh", "-c", forget, "sh", target, context(name)])
+}

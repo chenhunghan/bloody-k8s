@@ -1,0 +1,133 @@
+/// The command lines of the node's daemons.
+namespace plan
+
+pub fn kine_args() -> Vec<str> {
+    [
+        "$BIN/kine"
+        "--endpoint=sqlite://$DATA/state.db?_journal=WAL&cache=shared&_busy_timeout=30000&_txlock=immediate"
+        "--metrics-bind-address=127.0.0.1:2381"
+        "--listen-address=unix://$DATA/kine.sock"
+    ]
+}
+
+pub fn apiserver_args() -> Vec<str> {
+    [
+        "$BIN/kube-apiserver"
+        "--service-cluster-ip-range=$SERVICE_CIDR"
+        "--bind-address=0.0.0.0"
+        "--secure-port=6443"
+        "--advertise-address=$NODE_IP"
+        // manifests() holds the default/kubernetes endpoints instead.
+        "--endpoint-reconciler-type=none"
+        "--allow-privileged=true"
+        "--authorization-mode=Node,RBAC"
+        "--enable-admission-plugins=NodeRestriction"
+        "--client-ca-file=$PKI/ca.crt"
+        "--etcd-servers=unix://$DATA/kine.sock"
+        "--proxy-client-cert-file=$PKI/front-proxy-client.crt"
+        "--proxy-client-key-file=$PKI/front-proxy-client.key"
+        "--requestheader-allowed-names=front-proxy-client"
+        "--requestheader-client-ca-file=$PKI/front-proxy-ca.crt"
+        "--requestheader-extra-headers-prefix=X-Remote-Extra-"
+        "--requestheader-group-headers=X-Remote-Group"
+        "--requestheader-username-headers=X-Remote-User"
+        "--service-account-issuer=https://kubernetes.default.svc.cluster.local"
+        "--service-account-key-file=$PKI/sa.pub"
+        "--service-account-signing-key-file=$PKI/sa.key"
+        "--tls-cert-file=$PKI/apiserver.crt"
+        "--tls-private-key-file=$PKI/apiserver.key"
+        "--kubelet-client-certificate=$PKI/apiserver-kubelet-client.crt"
+        "--kubelet-client-key=$PKI/apiserver-kubelet-client.key"
+        "--kubelet-preferred-address-types=InternalIP,Hostname"
+        "--profiling=false"
+        // It has no peer to forward to, but would renew a lease for ever.
+        "--feature-gates=UnknownVersionInteroperabilityProxy=false"
+    ]
+}
+
+fn controller_manager_flags() -> Vec<str> {
+    [
+        "--kubeconfig=$PKI/controller-manager.conf"
+        "--authentication-kubeconfig=$PKI/controller-manager.conf"
+        "--authorization-kubeconfig=$PKI/controller-manager.conf"
+        "--bind-address=127.0.0.1"
+        "--client-ca-file=$PKI/ca.crt"
+        "--requestheader-client-ca-file=$PKI/front-proxy-ca.crt"
+        "--root-ca-file=$PKI/ca.crt"
+        "--service-account-private-key-file=$PKI/sa.key"
+        "--use-service-account-credentials=true"
+        "--cluster-signing-cert-file=$PKI/ca.crt"
+        "--cluster-signing-key-file=$PKI/ca.key"
+        "--service-cluster-ip-range=$SERVICE_CIDR"
+        "--allocate-node-cidrs=true"
+        "--cluster-cidr=$POD_CIDR"
+        "--controllers=*,-ttl"
+        "--leader-elect=false"
+        "--profiling=false"
+    ]
+}
+
+fn scheduler_flags() -> Vec<str> {
+    [
+        "--kubeconfig=$PKI/scheduler.conf"
+        "--authentication-kubeconfig=$PKI/scheduler.conf"
+        "--authorization-kubeconfig=$PKI/scheduler.conf"
+        "--bind-address=127.0.0.1"
+        "--leader-elect=false"
+        "--profiling=false"
+    ]
+}
+
+/// The controller manager and the scheduler in one process. The asset disks'
+/// Kubernetes binary takes both flag lists this way.
+pub fn controllers_args() -> Vec<str> {
+    let args: Vec<str> = ["$BIN/kube-controller-manager", "--vk8s-paired-v1"]
+    args.append_move(controller_manager_flags())
+    args.push("--")
+    args.append_move(scheduler_flags())
+    args
+}
+
+pub fn containerd_args() -> Vec<str> { ["$BIN/containerd", "--config", "/etc/containerd/config.toml"] }
+
+pub fn kubelet_args(c: Cluster) -> Vec<str> {
+    [
+        "$BIN/kubelet"
+        "--config=/etc/kubernetes/kubelet.yaml"
+        "--kubeconfig=$PKI/kubelet.conf"
+        "--root-dir=$DATA/kubelet"
+        "--hostname-override=${c.name}"
+        "--node-ip=$NODE_IP"
+        "--housekeeping-interval=30s"
+    ]
+}
+
+/// The binary picks its program by name, so kube-proxy runs through a link.
+pub fn proxy_args(c: Cluster) -> Vec<str> {
+    [
+        "/run/kube-proxy"
+        "--kubeconfig=$PKI/kube-proxy.conf"
+        "--cluster-cidr=$POD_CIDR"
+        "--hostname-override=${c.name}"
+        "--proxy-mode=iptables"
+        "--metrics-bind-address=127.0.0.1:10249"
+    ]
+}
+
+/// kube-router enforces network policies and does nothing else.
+pub fn policy_args(c: Cluster) -> Vec<str> {
+    [
+        "$BIN/kube-router"
+        "--run-firewall=true"
+        "--run-router=false"
+        "--run-service-proxy=false"
+        "--run-loadbalancer=false"
+        "--enable-cni=false"
+        "--use-nftables-for-netpol=false"
+        "--netpol-default-deny=true"
+        "--kubeconfig=$PKI/kubelet.conf"
+        "--hostname-override=${c.name}"
+        "--service-cluster-ip-range=$SERVICE_CIDR"
+        "--health-port=0"
+    ]
+}

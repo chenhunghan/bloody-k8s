@@ -1,0 +1,182 @@
+/// The boot of the node, as data: what the guest's PID 1 does, in order.
+namespace plan
+
+/// A long-running program that PID 1 restarts when it exits.
+@derive(std.Eq, std.Show)
+pub struct Daemon {
+    pub name: str
+    pub args: Vec<str>
+    /// Go's soft memory limit for it.
+    pub memory: str
+}
+
+@derive(std.Eq, std.Show)
+pub enum Step {
+    Mount { fs: str, source: str, target: str, options: str }
+    /// Loads the kernel modules this file lists, in order.
+    Modules { list: str }
+    Write { path: str, text: str }
+    /// Runs a program to its end. The boot stops if it fails.
+    Run { args: Vec<str> }
+    Start { daemon: Daemon }
+    WaitFile { path: str, seconds: u64 }
+    /// Runs a program again and again until it succeeds.
+    WaitRun { args: Vec<str>, seconds: u64 }
+    /// Waits for the network policies' first sync, then lets pod traffic pass.
+    OpenFirewall { seconds: u64 }
+    /// Hands the host the kubeconfig: the cluster is ready.
+    Publish { kubeconfig: str }
+}
+
+pub const BUSYBOX: str = "/bin/busybox"
+pub const ADMIN: str = "/var/lib/blood-k8s/pki/super-admin.conf"
+
+fn shell(script: str) -> Step { .Run { args: [BUSYBOX, "sh", "-ec", script.clone()] } }
+
+fn mount(fs: str, source: str, target: str, options: str) -> Step {
+    .Mount { fs: fs.clone(), source: source.clone(), target: target.clone(), options: options.clone() }
+}
+
+fn write(path: str, text: str) -> Step { .Write { path: path.clone(), text: text.clone() } }
+
+fn kubectl(args: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = ["$BIN/kubectl", "--kubeconfig=$ADMIN"]
+    all.append_cloned(args)
+    all
+}
+
+fn start(name: str, memory: str, move args: Vec<str>) -> Step { .Start { daemon: Daemon { name: name.clone(), memory: memory.clone(), args } } }
+
+fn system() -> Vec<Step> {
+    [
+        // More slack lets the kernel batch the timers of every program here.
+        write("/proc/self/timerslack_ns", "50000000")
+        mount("sysfs", "sys", "/sys", "nosuid,noexec,nodev")
+        mount("devtmpfs", "dev", "/dev", "mode=0755")
+        // Busybox's commands, where nothing better has them.
+        .Run { args: [BUSYBOX, "mkdir", "-p", "/sbin", "/usr/bin", "/usr/sbin"] }
+        .Run { args: [BUSYBOX, "--install", "-s"] }
+        mount("devpts", "devpts", "/dev/pts", "mode=0620,ptmxmode=0666")
+        mount("tmpfs", "shm", "/dev/shm", "mode=1777,nosuid,nodev")
+        mount("mqueue", "mqueue", "/dev/mqueue", "nosuid,nodev,noexec")
+        mount("tmpfs", "tmpfs", "/run", "mode=0755")
+        mount("tmpfs", "tmpfs", "/tmp", "mode=1777")
+        mount("cgroup2", "cgroup2", "/sys/fs/cgroup", "nsdelegate")
+        .Modules { list: "/etc/vk8s/modules" }
+        write("/proc/sys/net/ipv4/ip_forward", "1")
+        write("/proc/sys/net/bridge/bridge-nf-call-iptables", "1")
+        write("/proc/sys/net/bridge/bridge-nf-call-ip6tables", "1")
+        write("/proc/sys/fs/inotify/max_user_watches", "524288")
+        // Report free memory in 16 KiB blocks, a Mac's page size.
+        write("/sys/module/page_reporting/parameters/page_reporting_order", "2")
+        mount("ext4", "/dev/vdb", DATA, "")
+        mount("squashfs", "/dev/vdc", "/sets/node", "ro")
+        mount("squashfs", "/dev/vdd", "/sets/control-plane", "ro")
+        mount("overlay", "overlay", BIN, "ro,lowerdir=/sets/node:/sets/control-plane")
+    ]
+}
+
+fn network(c: Cluster) -> Vec<Step> {
+    [
+        shell("""
+            hostname ${c.name}
+            ip link set lo up
+            ip link set eth0 up
+            ip addr add $NODE_IP/24 dev eth0
+            ip route add default via $GATEWAY
+            """)
+        write("/etc/resolv.conf", "nameserver $RESOLVER\n")
+        write("/etc/hosts", "127.0.0.1 localhost\n$NODE_IP ${c.name}\n")
+    ]
+}
+
+/// The certificates last a year. They are made at the first boot, and again
+/// at a boot half a year later; the CAs and the service account key stay.
+fn certificates(c: Cluster) -> Vec<Step> {
+    [
+        write("$DATA/kubeadm.yaml", kubeadm_config(c))
+        shell("""
+            cd $DATA
+            mkdir -p pki
+            if [ -n "$$(find pki/made -mtime -180 2>/dev/null)" ]; then exit 0; fi
+            cd pki
+            for f in *.crt etcd/*.crt; do
+              case $$f in ca.crt|front-proxy-ca.crt|etcd/ca.crt) ;; *) rm -f $$f $${f%.crt}.key ;; esac
+            done
+            rm -f *.conf
+            $BIN/kubeadm init phase certs all --config $DATA/kubeadm.yaml
+            $BIN/kubeadm init phase kubeconfig all --config $DATA/kubeadm.yaml --kubeconfig-dir $PKI
+            $BIN/kubeadm kubeconfig user --config $DATA/kubeadm.yaml --client-name system:kube-proxy > kube-proxy.conf
+            sed -e 's#https://$NODE_IP:6443#https://127.0.0.1:${c.port}#' -e 's#kubernetes-super-admin@${c.name}#blood-k8s-${c.name}#g' \\
+              -e 's#kubernetes-super-admin#blood-k8s-${c.name}#g' -e 's#name: ${c.name}$$#name: blood-k8s-${c.name}#' \\
+              -e 's#cluster: ${c.name}$$#cluster: blood-k8s-${c.name}#' super-admin.conf > host.conf
+            sync
+            touch made
+            """)
+    ]
+}
+
+/// What the runtime needs on disk. Containers do not survive a restart, so the
+/// kubelet starts from nothing.
+fn node_files() -> Vec<Step> {
+    [
+        write("/etc/containerd/config.toml", containerd_config())
+        write("/etc/kubernetes/kubelet.yaml", kubelet_config())
+        write("/etc/kubernetes/manifests.yaml", manifests())
+        write("/etc/cni/net.d/10-blood-k8s.conflist", cni_config())
+        write("/run/firewall-closed", firewall_closed())
+        write("/run/firewall-open", firewall_open())
+        shell("""
+            mkdir -p /opt/cni/bin $DATA/log $DATA/kubelet
+            cp -a $BIN/cni/bin/* /opt/cni/bin/
+            rm -rf $DATA/kubelet/* $DATA/kine.sock
+            rm -rf /var/log
+            ln -s $DATA/log /var/log
+            ln -s $BIN/kubelet /run/kube-proxy
+            /usr/sbin/iptables-restore -w --noflush /run/firewall-closed
+            """)
+    ]
+}
+
+/// Every ten minutes: long logs are cut, and freed disk space goes to the host.
+pub const TIDY: str = """
+    for f in /var/log/*.log; do
+      [ -f "$$f" ] && [ "$$(stat -c %s "$$f")" -gt 16777216 ] || continue
+      tail -c 4194304 "$$f" > "$$f.1"
+      : > "$$f"
+    done
+    fstrim /var/lib/blood-k8s
+    """
+
+/// The whole boot.
+pub fn boot(c: Cluster) -> Vec<Step> {
+    let steps = system()
+    steps.append_move(network(c))
+    steps.append_move(node_files())
+    steps.push(start("containerd", "128MiB", containerd_args()))
+    steps.append_move(certificates(c))
+    let api: Vec<Step> = [
+        start("kine", "128MiB", kine_args())
+        .WaitFile { path: "$DATA/kine.sock", seconds: 60 }
+        start("kube-apiserver", "640MiB", apiserver_args())
+        .WaitFile { path: CONTAINERD_SOCK, seconds: 60 }
+        shell("""
+            ctr="$BIN/ctr --address $CONTAINERD_SOCK -n k8s.io images"
+            if [ -n "$$($$ctr ls -q name==registry.k8s.io/pause:3.10.2)" ]; then exit 0; fi
+            $$ctr import --local --discard-unpacked-layers $BIN/pause-image.tar
+            """)
+        .WaitRun { args: kubectl(["get", "--raw=/readyz"]), seconds: 180 }
+        start("kube-controller-manager", "384MiB", controllers_args())
+        start("kubelet", "192MiB", kubelet_args(c))
+        start("kube-proxy", "64MiB", proxy_args(c))
+        .WaitRun { args: kubectl(["apply", "--server-side", "--force-conflicts", "--field-manager=blood-k8s", "-f", "/etc/kubernetes/manifests.yaml"]), seconds: 60 }
+        .WaitRun { args: kubectl(["wait", "--for=create", "--for=jsonpath={.spec.podCIDR}", "--timeout=30s", "node/${c.name}"]), seconds: 120 }
+        start("kube-router", "64MiB", policy_args(c))
+        .OpenFirewall { seconds: 120 }
+        .WaitRun { args: kubectl(["wait", "--for=condition=Ready", "--timeout=60s", "node/${c.name}"]), seconds: 120 }
+        .WaitRun { args: kubectl(["-n", "kube-system", "rollout", "status", "deployment/coredns", "--timeout=60s"]), seconds: 180 }
+        .Publish { kubeconfig: "$PKI/host.conf" }
+    ]
+    steps.append_move(move api)
+    steps
+}

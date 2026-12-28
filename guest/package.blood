@@ -1,0 +1,6 @@
+Package {
+    name: "guest"
+    entry: "guest.main"
+    deps: [Dep { name: "plan" }]
+    ffi: Ffi { symbols: ["mount", "syscall", "waitpid", "reboot", "sync", "kill", "poll", "read"] }
+}
