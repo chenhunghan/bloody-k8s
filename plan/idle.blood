@@ -9,6 +9,12 @@ namespace plan
 
 /// How often `Reclaim.next` wants to be asked.
 pub const RECLAIM_SECONDS: u64 = 30
+/// How often to gather an idle node's scattered free memory into blocks big
+/// enough to give back.
+pub const COMPACT_SECONDS: u64 = 600
+/// 4 MiB of pages. Compaction moves pages to memory the host had back, so for
+/// less it costs more than it returns.
+const SCATTERED_PAGES: u64 = 1024
 const BUSY_PERCENT: u64 = 10
 const KEEP_KIB: u64 = 65536
 const WORTHWHILE_KIB: u64 = 16384
@@ -55,19 +61,40 @@ pub fn counters(stat: str, vmstat: str, meminfo: str) -> Counters {
     Counters { total, idle, refaults: field(vmstat, "workingset_refault_file "), cache_kib: cache }
 }
 
+/// Whether the node was idle between two counts.
+pub fn rested(then: Counters, now: Counters) -> bool {
+    if now.total <= then.total || now.idle < then.idle { return false }
+    let all = now.total - then.total
+    let idle = std.num.min(now.idle - then.idle, all)
+    (all - idle) * 100 < all * BUSY_PERCENT
+}
+
+/// Whether much free memory is in blocks of one or two pages, too small for the
+/// guest to report. From the text of /proc/buddyinfo, whose lines are
+/// `Node 0, zone DMA` and the number of free blocks of 1, 2, 4... pages.
+pub fn scattered(buddyinfo: str) -> bool {
+    let pages: u64 = 0
+    for line in buddyinfo.split("\n") {
+        let words = line.clone().split_whitespace()
+        if words.len() < 6 { continue }
+        pages += (std.text.parse_u64(words[4]) ?? 0) + 2 * (std.text.parse_u64(words[5]) ?? 0)
+    }
+    pages >= SCATTERED_PAGES
+}
+
 /// How many KiB of page cache to give up now.
 pub fn Reclaim.next(mut r: Reclaim, now: Counters) -> u64 {
     let before = r.last
     r.last = .Some(now)
     let .Some(then) = before else { return 0 }
-    if now.refaults > then.refaults + MAX_REFAULTS { r.back_off = BACK_OFF }
+    // A busy node reads pages back because a program starts, which says nothing
+    // about whether the cache is worth keeping.
+    let idle = rested(then, now)
+    if idle && now.refaults > then.refaults + MAX_REFAULTS { r.back_off = BACK_OFF }
     if r.back_off > 0 {
         r.back_off -= 1
         return 0
     }
-    if now.total <= then.total || now.idle < then.idle { return 0 }
-    let all = now.total - then.total
-    let rested = std.num.min(now.idle - then.idle, all)
-    if (all - rested) * 100 >= all * BUSY_PERCENT { return 0 }
+    if !idle { return 0 }
     if now.cache_kib < KEEP_KIB + WORTHWHILE_KIB { 0 } else { now.cache_kib - KEEP_KIB }
 }

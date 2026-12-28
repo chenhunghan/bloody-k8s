@@ -46,7 +46,10 @@ pub fn check_name(name: str) fails { BadName } {
 
 /// How the host tells the guest which cluster it is.
 pub fn command_line(c: Cluster) -> str {
-    "console=ttyAMA0 quiet panic=5 bk.name=${c.name} bk.port=${c.port}"
+    // Huge pages only for programs that ask: they would back the unused parts
+    // of each daemon's heap too. Unbound kernel work runs on a CPU that is
+    // awake already.
+    "console=ttyAMA0 quiet panic=5 transparent_hugepage=madvise workqueue.power_efficient=1 bk.name=${c.name} bk.port=${c.port}"
 }
 
 /// Reads back what `command_line` wrote.

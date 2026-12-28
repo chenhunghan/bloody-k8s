@@ -69,12 +69,16 @@ fn assets(home: str) -> str needs { Host } fails { Problem, std.sys.IoError } {
     dir
 }
 
-/// The initramfs with this build's PID 1 in it.
+/// The initramfs with this build's PID 1 in it. The ones of earlier builds go:
+/// a VM reads its own only while it starts.
 fn initramfs(dir: str, program: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let init = std.sys.Fs.read(program)?
     let path = "$dir/initramfs-${std.enc.hex_32(std.crypto.sha256(init))[..16]}.cpio"
     if !std.sys.Fs.exists(path)? {
         let packed = plan.with_program(std.sys.Fs.read("$dir/vk8s.cpio")?, "sbin/vk8s-init", init)
+        for old in std.sys.Fs.list(dir)? {
+            if old.name.starts_with("initramfs-") { std.sys.Fs.remove("$dir/${old.name}")? }
+        }
         std.sys.Fs.write_atomic(path, packed)?
     }
     path

@@ -262,6 +262,7 @@ pub fn manifests() -> str {
             command: ["/coredns", "-conf", "/etc/coredns/Corefile"]
             env:
             - {name: GOGC, value: "50"}
+            - {name: GOMAXPROCS, value: "1"}
             - {name: GOMEMLIMIT, value: "64MiB"}
             securityContext:
               runAsNonRoot: true

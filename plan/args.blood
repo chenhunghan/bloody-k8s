@@ -41,7 +41,9 @@ pub fn apiserver_args() -> Vec<str> {
         "--kubelet-preferred-address-types=InternalIP,Hostname"
         "--profiling=false"
         // It has no peer to forward to, but would renew a lease for ever.
-        "--feature-gates=UnknownVersionInteroperabilityProxy=false"
+        "--feature-gates=UnknownVersionInteroperabilityProxy=false,APIServerIdentity=false"
+        // Few enough clients watch one small node to be served from the store.
+        "--watch-cache=false"
     ]
 }
 

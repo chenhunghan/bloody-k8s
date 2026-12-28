@@ -37,6 +37,8 @@ fn environment(memory: str) -> Vec<str> {
     let env: Vec<str> = ["PATH=${plan.BIN}:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/tmp"]
     if !memory.is_empty() {
         env.push("GOGC=50")
+        // Each thread that runs Go code keeps caches of its own.
+        env.push("GOMAXPROCS=1")
         env.push("GOMEMLIMIT=$memory")
     }
     env
@@ -268,6 +270,8 @@ fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "
 pub fn Node.supervise(mut n: Node) needs { Host } {
     let reclaim = plan.Reclaim {}
     let next_reclaim: u64 = 0
+    let counts = plan.counters(read("/proc/stat"), "", "")
+    let next_compact = std.sys.Clock.now() + plan.COMPACT_SECONDS / 2 * SECOND
     let next_trim = std.sys.Clock.now() + 60 * SECOND
     loop {
         n.tend()
@@ -277,6 +281,12 @@ pub fn Node.supervise(mut n: Node) needs { Host } {
             next_reclaim = now + plan.RECLAIM_SECONDS * SECOND
             let kib = reclaim.next(plan.counters(read("/proc/stat"), read("/proc/vmstat"), read("/proc/meminfo")))
             if kib > 0 { let _ = try write_file("/sys/fs/cgroup/memory.reclaim", "${kib}K swappiness=0") }
+        }
+        if now >= next_compact {
+            next_compact = now + plan.COMPACT_SECONDS * SECOND
+            let then = counts
+            counts = plan.counters(read("/proc/stat"), "", "")
+            if plan.rested(then, counts) && plan.scattered(read("/proc/buddyinfo")) { let _ = try write_file("/proc/sys/vm/compact_memory", "1") }
         }
         if now >= next_trim {
             next_trim = now + 600 * SECOND

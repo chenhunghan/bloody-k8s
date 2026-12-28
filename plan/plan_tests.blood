@@ -72,3 +72,24 @@ test "a node that reads its pages back is left alone for an hour" {
     while r.next(Counters { total: 3000 + quiet * 1000, idle: 3000 + quiet * 1000, refaults: 5000, cache_kib: 200000 }) == 0 { quiet += 1 }
     assert quiet == 119
 }
+
+test "an idle node is one that is busy less than a tenth of the time" {
+    let then = Counters { total: 1000, idle: 900 }
+    assert(rested(then, Counters { total: 2000, idle: 1810 }))
+    assert(!rested(then, Counters { total: 2000, idle: 1800 }))
+    // Counters that went backwards say nothing.
+    assert(!rested(then, Counters { total: 900, idle: 850 }))
+}
+
+test "memory is scattered when 4 MiB of it is in the smallest blocks" {
+    assert(!scattered("Node 0, zone      DMA    200    400    900   3\n"))
+    assert(scattered("Node 0, zone      DMA    200    400    0   3\nNode 0, zone   Normal   24   0   0   0\n"))
+    assert(!scattered(""))
+}
+
+test "a program that starts doesn't stop the node from giving up cache" {
+    let r = Reclaim {}
+    let _ = r.next(Counters { total: 1000, idle: 1000, refaults: 0, cache_kib: 200000 })
+    assert r.next(Counters { total: 2000, idle: 1500, refaults: 30000, cache_kib: 400000 }) == 0
+    assert r.next(Counters { total: 3000, idle: 2500, refaults: 30000, cache_kib: 400000 }) == 400000 - 65536
+}

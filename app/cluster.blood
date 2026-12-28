@@ -207,7 +207,7 @@ pub fn delete(name: str) needs { Host } fails { Problem, std.sys.IoError } {
 test "the VMM is told everything the cluster needs" {
     let args = vmm_args(Settings { name: "dev", port: 17443, publish: ["8080:30080"] }, "/c", "/a", "/i")
     assert args.contains("127.0.0.1:17443:6443,127.0.0.1:8080:30080")
-    assert args.contains("console=ttyAMA0 quiet panic=5 bk.name=dev bk.port=17443")
+    assert args.contains("console=ttyAMA0 quiet panic=5 transparent_hugepage=madvise workqueue.power_efficient=1 bk.name=dev bk.port=17443")
     assert args.len() % 2 == 0
 }
 
