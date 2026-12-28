@@ -18,6 +18,24 @@ You get Kubernetes v1.36.6 with containerd, CoreDNS, Services and
 NetworkPolicies. There is one node, no load balancer, no storage class and
 no metrics server.
 
+## How light it is
+
+One cluster of each kind on the same M5 Pro at the same time, on 28 December
+2026: two CPUs and 2 GiB each, 12 minutes empty and then 12 with one nginx pod.
+Memory is what macOS charges to the cluster's processes at the end
+(`phys_footprint`). CPU is the share of one core over the last ten minutes.
+
+| | blood-k8s | bend-vk8s v1.36.6-b10d09b0 |
+|---|---:|---:|
+| Memory, empty | **477 MB** | 541 MB |
+| CPU, empty | **1.0%** | 1.8% |
+| Memory with nginx | **520 MB** | 611 MB |
+| CPU with nginx | **1.4%** | 2.0% |
+| Disk of an empty cluster | 10 MiB | **5 MiB** |
+
+This is one run. `scripts/idle.sh NAME 600` measures a cluster of yours. An image
+takes more disk here than in bend-vk8s, whose clusters share one image store.
+
 ## Build
 
 It needs macOS 15 or later on Apple Silicon, and:
