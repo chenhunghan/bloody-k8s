@@ -2,9 +2,11 @@
 ///
 /// The VMM returns whatever memory the guest reports as free, but the page
 /// cache counts as used: after an image pull it would hold hundreds of MiB of
-/// the host's memory for good. So PID 1 shrinks the cache, though only while
-/// the node is idle, never below a floor, and not while the node keeps reading
-/// the same pages back.
+/// the host's memory for good. So PID 1 shrinks the cache. The kernel can't say
+/// how much of it the node needs, so PID 1 finds out: it takes nearly all of it
+/// once, and what the node has read back a minute later is what it needs. As
+/// reading back costs CPU time, it takes more only when the cache has grown
+/// well past that, or after an hour.
 namespace plan
 
 /// How often `Reclaim.next` wants to be asked.
@@ -17,18 +19,25 @@ pub const COMPACT_SECONDS: u64 = 600
 const SCATTERED_PAGES: u64 = 1024
 const BUSY_PERCENT: u64 = 10
 const KEEP_KIB: u64 = 65536
-const WORTHWHILE_KIB: u64 = 16384
-/// 10 MiB of pages.
-const MAX_REFAULTS: u64 = 2560
-/// An hour of not trying.
-const BACK_OFF: u64 = 120
+/// How far past what the node needs the cache may grow.
+const GROWTH_KIB: u64 = 65536
+/// How many turns the node gets to read back what it needs.
+const SETTLE: u64 = 2
+/// How many turns until what the node needs is found out anew: an hour.
+const FORGET: u64 = 120
 
-/// What the kernel counts, all growing except `cache_kib`.
+/// What the kernel counts. The first two only grow.
 @derive(Copy, std.Eq, std.Show)
-pub struct Counters { total: u64 = 0, idle: u64 = 0, refaults: u64 = 0, cache_kib: u64 = 0 }
+pub struct Counters { total: u64 = 0, idle: u64 = 0, cache_kib: u64 = 0 }
 
 @derive(Copy, std.Eq, std.Show)
-pub struct Reclaim { last: Option<Counters> = .None, back_off: u64 = 0 }
+pub struct Reclaim {
+    last: Option<Counters> = .None
+    /// The turns since the cache was last taken.
+    since: u64 = 0
+    /// How much the node read back then, or 0 when that isn't known.
+    needs_kib: u64 = 0
+}
 
 /// The second word of the line that starts with `key`, or 0.
 fn field(text: str, key: str) -> u64 {
@@ -41,8 +50,8 @@ fn field(text: str, key: str) -> u64 {
     0
 }
 
-/// From the texts of /proc/stat, /proc/vmstat and /proc/meminfo.
-pub fn counters(stat: str, vmstat: str, meminfo: str) -> Counters {
+/// From the texts of /proc/stat and /proc/meminfo.
+pub fn counters(stat: str, meminfo: str) -> Counters {
     let total: u64 = 0
     let idle: u64 = 0
     for line in stat.split("\n") {
@@ -58,7 +67,7 @@ pub fn counters(stat: str, vmstat: str, meminfo: str) -> Counters {
         }
     }
     let cache = field(meminfo, "Active(file):") + field(meminfo, "Inactive(file):")
-    Counters { total, idle, refaults: field(vmstat, "workingset_refault_file "), cache_kib: cache }
+    Counters { total, idle, cache_kib: cache }
 }
 
 /// Whether the node was idle between two counts.
@@ -86,15 +95,16 @@ pub fn scattered(buddyinfo: str) -> bool {
 pub fn Reclaim.next(mut r: Reclaim, now: Counters) -> u64 {
     let before = r.last
     r.last = .Some(now)
-    let .Some(then) = before else { return 0 }
-    // A busy node reads pages back because a program starts, which says nothing
-    // about whether the cache is worth keeping.
-    let idle = rested(then, now)
-    if idle && now.refaults > then.refaults + MAX_REFAULTS { r.back_off = BACK_OFF }
-    if r.back_off > 0 {
-        r.back_off -= 1
+    r.since += 1
+    let .Some(then) = before else {
+        r.since = SETTLE
         return 0
     }
-    if !idle { return 0 }
-    if now.cache_kib < KEEP_KIB + WORTHWHILE_KIB { 0 } else { now.cache_kib - KEEP_KIB }
+    if r.since < SETTLE { return 0 }
+    if r.since == SETTLE { r.needs_kib = now.cache_kib }
+    if r.since > FORGET { r.needs_kib = 0 }
+    let enough = std.num.max(r.needs_kib, KEEP_KIB) + GROWTH_KIB
+    if !rested(then, now) || now.cache_kib < enough { return 0 }
+    r.since = 0
+    now.cache_kib - KEEP_KIB
 }

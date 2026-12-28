@@ -50,27 +50,44 @@ test "pod traffic is let through only once policies are synced" {
 }
 
 test "counters come from the kernel's files" {
-    let c = counters("cpu  10 0 20 70 0 0 0 0 5 5\ncpu0 1 1 1 1\n", "nr_free 1\nworkingset_refault_file 42\n", "MemFree: 5 kB\nActive(file):     100 kB\nInactive(file):   200 kB\n")
-    assert c == Counters { total: 100, idle: 70, refaults: 42, cache_kib: 300 }
+    let c = counters("cpu  10 0 20 70 0 0 0 0 5 5\ncpu0 1 1 1 1\n", "MemFree: 5 kB\nActive(file):     100 kB\nInactive(file):   200 kB\n")
+    assert c == Counters { total: 100, idle: 70, cache_kib: 300 }
 }
 
-test "only an idle node gives up page cache" {
-    let r = Reclaim {}
-    assert r.next(Counters { total: 1000, idle: 900, refaults: 0, cache_kib: 200000 }) == 0
-    assert r.next(Counters { total: 2000, idle: 1880, refaults: 0, cache_kib: 200000 }) == 200000 - 65536
-    // Half busy.
-    assert r.next(Counters { total: 3000, idle: 2380, refaults: 0, cache_kib: 200000 }) == 0
-    // Little to gain.
-    assert r.next(Counters { total: 4000, idle: 3380, refaults: 0, cache_kib: 70000 }) == 0
+/// What `r` asks for after another half minute, `busy` percent of it busy, that
+/// leaves `cache_kib` in the cache.
+fn turn(mut r: Reclaim, mut now: Counters, busy: u64, cache_kib: u64) -> u64 {
+    now = Counters { total: now.total + 1000, idle: now.idle + 1000 - busy * 10, cache_kib }
+    r.next(now)
 }
 
-test "a node that reads its pages back is left alone for an hour" {
+test "an idle node gives up cache once, then only what it doesn't need" {
     let r = Reclaim {}
-    let _ = r.next(Counters { total: 1000, idle: 1000, refaults: 0, cache_kib: 200000 })
-    assert r.next(Counters { total: 2000, idle: 2000, refaults: 5000, cache_kib: 200000 }) == 0
-    let quiet: u64 = 0
-    while r.next(Counters { total: 3000 + quiet * 1000, idle: 3000 + quiet * 1000, refaults: 5000, cache_kib: 200000 }) == 0 { quiet += 1 }
-    assert quiet == 119
+    let now = Counters {}
+    assert turn(mut r, mut now, 0, 400000) == 0
+    // Busy.
+    assert turn(mut r, mut now, 50, 400000) == 0
+    assert turn(mut r, mut now, 5, 400000) == 400000 - 65536
+    // It reads back 200000 KiB, and that is left alone.
+    assert turn(mut r, mut now, 5, 150000) == 0
+    assert turn(mut r, mut now, 5, 200000) == 0
+    assert turn(mut r, mut now, 5, 250000) == 0
+    // An image is pulled.
+    assert turn(mut r, mut now, 5, 420000) == 420000 - 65536
+}
+
+test "what the node needs is found out anew every hour" {
+    let r = Reclaim {}
+    let now = Counters {}
+    let taken: u64 = 0
+    for _ in 0..366 { if turn(mut r, mut now, 0, 300000) > 0 { taken += 1 } }
+    assert taken == 4
+}
+
+test "a small cache is left alone" {
+    let r = Reclaim {}
+    let now = Counters {}
+    for _ in 0..200 { assert turn(mut r, mut now, 0, 120000) == 0 }
 }
 
 test "an idle node is one that is busy less than a tenth of the time" {
@@ -85,11 +102,4 @@ test "memory is scattered when 4 MiB of it is in the smallest blocks" {
     assert(!scattered("Node 0, zone      DMA    200    400    900   3\n"))
     assert(scattered("Node 0, zone      DMA    200    400    0   3\nNode 0, zone   Normal   24   0   0   0\n"))
     assert(!scattered(""))
-}
-
-test "a program that starts doesn't stop the node from giving up cache" {
-    let r = Reclaim {}
-    let _ = r.next(Counters { total: 1000, idle: 1000, refaults: 0, cache_kib: 200000 })
-    assert r.next(Counters { total: 2000, idle: 1500, refaults: 30000, cache_kib: 400000 }) == 0
-    assert r.next(Counters { total: 3000, idle: 2500, refaults: 30000, cache_kib: 400000 }) == 400000 - 65536
 }
