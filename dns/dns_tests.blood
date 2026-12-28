@@ -1,0 +1,157 @@
+namespace dns
+
+const NAMES: str = """
+    NS default.svc.cluster.local
+    A web.default.svc.cluster.local 10.96.0.10
+    SRV _http._tcp.web.default.svc.cluster.local 80 web.default.svc.cluster.local
+    PTR 10.0.96.10.in-addr.arpa web.default.svc.cluster.local
+    A db.default.svc.cluster.local 10.244.0.5
+    A db.default.svc.cluster.local 10.244.0.6
+    CNAME out.default.svc.cluster.local example.com
+    CNAME alias.default.svc.cluster.local web.default.svc.cluster.local
+    CNAME gone.default.svc.cluster.local none.default.svc.cluster.local
+
+    """
+
+/// A question as a client sends it, with or without EDNS.
+fn question(name: str, kind: u16, extended: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(0x1234_0100)
+    out.push_u16_be(1)
+    out.push_u32_be(0)
+    out.push_u16_be(if extended { 1 } else { 0 })
+    write_name(mut out, name)
+    out.push_u16_be(kind)
+    out.push_u16_be(1)
+    if extended {
+        out.push_byte(0)
+        out.push_u16_be(OPT)
+        out.push_u16_be(4096)
+        out.push_u32_be(0)
+        out.push_u16_be(0)
+    }
+    out.into_vec()
+}
+
+/// What a message says: its code, then its answers.
+fn told(m: [u8]) -> str {
+    let out = "${m[3] & 15}"
+    let (_, end) = read_name(m, HEADER) ?? { return "bad" }
+    let at = end + 4
+    for _ in 0..std.bytes.load_u16_be(m, 6) {
+        let (owner, after) = read_name(m, at) ?? { return "bad" }
+        let kind = std.bytes.load_u16_be(m, after)
+        let data = after + 10
+        at = data + std.bytes.load_u16_be(m, after + 8).to_u64()
+        let what = match kind {
+            1 => std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(m, data)).text()
+            33 => "${std.bytes.load_u16_be(m, data + 4)} ${(read_name(m, data + 6) ?? ("bad", 0)).0}"
+            16 => std.bytes.to_str(m[data + 1..at]) ?? "bad"
+            _ => (read_name(m, data) ?? ("bad", 0)).0
+        }
+        out.push("; $owner $kind $what")
+    }
+    out
+}
+
+fn asked(name: str, kind: u16) -> str {
+    match zone(NAMES).answer(question(name, kind, false), 0) {
+        .Answer { message } => told(message)
+        .Forward => "forward"
+        .Follow { ask } => "follow ${(query(ask) ?? Query { name: "bad", kind: 0, end: 0 }).name}"
+        .Ignore => "ignore"
+    }
+}
+
+test "Services answer by name, port and address" {
+    assert asked("web.default.svc.cluster.local", A) == "0; web.default.svc.cluster.local 1 10.96.0.10"
+    assert asked("WEB.Default.svc.cluster.local", A) == "0; web.default.svc.cluster.local 1 10.96.0.10"
+    assert asked("_http._tcp.web.default.svc.cluster.local", SRV) == "0; _http._tcp.web.default.svc.cluster.local 33 80 web.default.svc.cluster.local"
+    assert asked("10.0.96.10.in-addr.arpa", PTR) == "0; 10.0.96.10.in-addr.arpa 12 web.default.svc.cluster.local"
+    assert asked("dns-version.cluster.local", TXT) == "0; dns-version.cluster.local 16 1.1.0"
+}
+
+test "a name that exists has no error, and one that doesn't has" {
+    // IPv6: a client that asks for both must not take the name for missing.
+    assert asked("web.default.svc.cluster.local", 28) == "0"
+    assert asked("default.svc.cluster.local", A) == "0"
+    assert asked("_tcp.web.default.svc.cluster.local", A) == "0"
+    assert asked("cluster.local", A) == "0"
+    assert asked("nope.default.svc.cluster.local", A) == "3"
+    assert asked("web.nope.svc.cluster.local", A) == "3"
+}
+
+test "a pod's address is in its name, in a namespace that exists" {
+    assert asked("10-244-0-5.default.pod.cluster.local", A) == "0; 10-244-0-5.default.pod.cluster.local 1 10.244.0.5"
+    assert asked("10-244-0-5.nope.pod.cluster.local", A) == "3"
+    assert asked("x.default.pod.cluster.local", A) == "3"
+}
+
+test "names outside go to the resolver outside" {
+    assert asked("example.com", A) == "forward"
+    assert asked("notcluster.local", A) == "forward"
+    assert asked("8.8.8.8.in-addr.arpa", PTR) == "forward"
+    assert asked("in-addr.arpa", PTR) == "forward"
+}
+
+test "each address of a headless Service comes first in turn" {
+    let z = zone(NAMES)
+    let q = question("db.default.svc.cluster.local", A, false)
+    let first: Vec<str> = []
+    for turn in 0..2 { if z.answer(q, turn) is .Answer { message } { first.push(told(message)) } }
+    assert first[0] == "0; db.default.svc.cluster.local 1 10.244.0.5; db.default.svc.cluster.local 1 10.244.0.6"
+    assert first[1] == "0; db.default.svc.cluster.local 1 10.244.0.6; db.default.svc.cluster.local 1 10.244.0.5"
+}
+
+test "an ExternalName is followed, in the cluster or outside" {
+    assert asked("alias.default.svc.cluster.local", A) == "0; alias.default.svc.cluster.local 5 web.default.svc.cluster.local; web.default.svc.cluster.local 1 10.96.0.10"
+    assert asked("gone.default.svc.cluster.local", A) == "0; gone.default.svc.cluster.local 5 none.default.svc.cluster.local"
+    assert asked("out.default.svc.cluster.local", A) == "follow example.com"
+    assert asked("out.default.svc.cluster.local", CNAME) == "0; out.default.svc.cluster.local 5 example.com"
+    // The resolver's answer names things by pointing into its own message.
+    let reply = std.bytes.Bytes.new()
+    reply.push_bytes(question("example.com", A, false))
+    reply.set(2, 0x81)
+    reply.set(3, 0x80)
+    reply.put_u16_be(6, 2)
+    let alias = head(mut reply, .None, CNAME, 60)
+    reply.push_bytes(b"\x01e\xc0\x14")
+    finish(mut reply, alias)
+    let address = head(mut reply, .Some("e.com"), A, 60)
+    reply.push_u32_be(0x01020304)
+    finish(mut reply, address)
+    let m = question("out.default.svc.cluster.local", A, false)
+    assert told(outside(m, reply)) == "0; out.default.svc.cluster.local 5 example.com; example.com 5 e.com; e.com 1 1.2.3.4"
+    // Cut anywhere, it is still safe to read.
+    for n in 0..reply.len() { let _ = outside(m, reply.view_of()[0..n]) }
+}
+
+test "what isn't a question is ignored" {
+    let z = zone(NAMES)
+    let m = question("web.default.svc.cluster.local", A, true)
+    for n in 0..HEADER + 5 { assert z.answer(m.view_of()[0..n], 0) is .Ignore }
+    let looped: Vec<u8> = m.clone()
+    looped[12] = 0xc0
+    looped[13] = 12
+    assert z.answer(looped, 0) is .Ignore
+    looped[2] = 0x81
+    assert z.answer(looped, 0) is .Ignore
+}
+
+test "an answer too long for a datagram says so" {
+    let names = ""
+    for i in 0..100 { names.push("A big.default.svc.cluster.local 10.244.0.$i\n") }
+    let z = zone(names)
+    for extended in [false, true] {
+        let m = question("big.default.svc.cluster.local", A, extended)
+        let q = query(m) ?? { return }
+        assert q.limit == if extended { 1232 } else { 512 }
+        if z.answer(m, 0) is .Answer { message } {
+            assert message.len() > 1600
+            let short = datagram(m, message)
+            assert short.len() < 100
+            assert short[2] & 2 == 2
+            assert std.bytes.load_u16_be(short, 6) == 0
+        }
+    }
+}

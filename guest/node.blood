@@ -140,22 +140,6 @@ fn Node.until(mut n: Node, what: str, seconds: u64, every: i32, ready: () -> boo
     }
 }
 
-fn load_modules(list: str) needs { Host } {
-    for path in (std.sys.Fs.read_text(list) ?? "").split("\n") {
-        if path.is_empty() { continue }
-        let problem: Option<str> = try {
-            let file = std.sys.Fs.open(path, .Read)?
-            defer std.sys.Fs.close_quiet(move file)
-            let _ = Linux.load_module(FINIT_MODULE, file.borrow().raw_fd(), c"", 0)?
-            .None
-        } catch {
-            std.sys.IoError { kind, .. } => .Some(kind.message())
-            std.os.Errno { code } => if code == 17 { .None } else { .Some("error $code") }
-        }
-        if problem is .Some(why) { say("module $path: $why") }
-    }
-}
-
 fn write_file(path: str, text: str) needs { std.sys.Fs } fails { Halt } {
     let result: Option<str> = try {
         if path.starts_with("/proc/") || path.starts_with("/sys/") {
@@ -199,10 +183,7 @@ fn must(problem: Option<str>) fails { Halt } { if problem is .Some(why) { fail H
 fn Node.carry_out(mut n: Node, step: plan.Step) needs { Host } fails { Halt } {
     match step {
         .Mount { fs, source, target, options } => mount(fs, source, target, options)?
-        .Modules { list } => {
-            load_modules(list)
-            n.find_buttons()
-        }
+        .Buttons => n.find_buttons()
         .Write { path, text } => write_file(path, text)?
         .Run { args } => must(run(args))?
         .Start { daemon } => n.services.push(Service { daemon: daemon.clone(), pid: launch(daemon) })

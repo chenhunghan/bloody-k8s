@@ -5,10 +5,9 @@ set -eu
 cd "$(dirname "$0")/.."
 mkdir -p out
 
-# This commit boots the XZ kernel directly and gives idle memory back better
-# than the published main. It isn't on GitHub yet, so it comes from a local
-# checkout.
-VMM_COMMIT=fa4a6eb
+# This commit maps the node's programs into the VM from a file (--pmem). It is
+# on the branch pmem of a local checkout, not on GitHub yet.
+VMM_COMMIT=13a8479
 VMM_SOURCE=${BEND_VMM:-$HOME/bend-vmm}
 if [ "$(cat out/bend-vmm.commit 2>/dev/null)" != "$VMM_COMMIT" ]; then
   rm -rf out/bend-vmm-src

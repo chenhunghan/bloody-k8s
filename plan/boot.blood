@@ -13,8 +13,8 @@ pub struct Daemon {
 @derive(std.Eq, std.Show)
 pub enum Step {
     Mount { fs: str, source: str, target: str, options: str }
-    /// Loads the kernel modules this file lists, in order.
-    Modules { list: str }
+    /// Finds the power button, once there are devices.
+    Buttons
     Write { path: str, text: str }
     /// Runs a program to its end. The boot stops if it fails.
     Run { args: Vec<str> }
@@ -50,6 +50,9 @@ fn start(name: str, memory: str, move args: Vec<str>) -> Step { .Start { daemon:
 /// The directory from which `kube-one` takes its components' flags.
 const ONE: str = "/run/one"
 
+/// What the DNS server's pod sees: its program and the cluster's names.
+const NAMES: str = "/run/names"
+
 /// Kubernetes is one process, kube/one.go, that runs a component as soon as its
 /// flags are there. When it is started again, all of them are.
 fn component(name: str, flags: Vec<str>) -> Step { write("$ONE/$name", std.text.join(flags, "\n")) }
@@ -69,7 +72,7 @@ fn system() -> Vec<Step> {
         mount("tmpfs", "tmpfs", "/run", "mode=0755")
         mount("tmpfs", "tmpfs", "/tmp", "mode=1777")
         mount("cgroup2", "cgroup2", "/sys/fs/cgroup", "nsdelegate")
-        .Modules { list: "/etc/vk8s/modules" }
+        .Buttons
         write("/proc/sys/net/ipv4/ip_forward", "1")
         write("/proc/sys/net/bridge/bridge-nf-call-iptables", "1")
         write("/proc/sys/net/bridge/bridge-nf-call-ip6tables", "1")
@@ -77,9 +80,9 @@ fn system() -> Vec<Step> {
         // Report free memory in 16 KiB blocks, a Mac's page size.
         write("/sys/module/page_reporting/parameters/page_reporting_order", "2")
         mount("ext4", "/dev/vdb", DATA, "")
-        mount("squashfs", "/dev/vdc", "/sets/node", "ro")
-        mount("squashfs", "/dev/vdd", "/sets/control-plane", "ro")
-        mount("overlay", "overlay", BIN, "ro,lowerdir=/sets/node:/sets/control-plane")
+        // The host's file, mapped into the VM: programs run from it in place, so
+        // their code takes none of the VM's memory.
+        mount("erofs", "/dev/pmem0", BIN, "ro,dax=always")
     ]
 }
 
@@ -134,7 +137,8 @@ fn node_files() -> Vec<Step> {
         write("/run/firewall-closed", firewall_closed())
         write("/run/firewall-open", firewall_open())
         shell("""
-            mkdir -p /opt/cni/bin $DATA/log $DATA/kubelet
+            mkdir -p /opt/cni/bin $DATA/log $DATA/kubelet $NAMES
+            cp /proc/1/exe $NAMES/server
             cp -a $BIN/cni/bin/* /opt/cni/bin/
             rm -rf $DATA/kubelet/* $DATA/kine.sock
             rm -rf /var/log
@@ -177,6 +181,7 @@ pub fn boot(c: Cluster) -> Vec<Step> {
         component("kube-controller-manager", controllers_flags())
         component("kubelet", kubelet_flags(c))
         component("kube-proxy", proxy_flags(c))
+        component("names", names_flags())
         .WaitRun { args: kubectl(["apply", "--server-side", "--force-conflicts", "--field-manager=blood-k8s", "-f", "/etc/kubernetes/manifests.yaml"]), seconds: 60 }
         .WaitRun { args: kubectl(["wait", "--for=create", "--for=jsonpath={.spec.podCIDR}", "--timeout=30s", "node/${c.name}"]), seconds: 120 }
         component("kube-router", policy_flags(c))

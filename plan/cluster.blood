@@ -23,7 +23,7 @@ pub const BIN: str = "/opt/k8s"
 pub const CONTAINERD_SOCK: str = "/run/containerd/containerd.sock"
 
 /// The disk that carries the kubeconfig out to the host.
-pub const MAILBOX_DISK: str = "/dev/vde"
+pub const MAILBOX_DISK: str = "/dev/vdc"
 
 @derive(std.Eq, std.Show)
 pub struct Cluster {

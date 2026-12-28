@@ -95,14 +95,16 @@ fn programs() -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoErr
     std.path.parent(path) ?? "."
 }
 
-pub fn vmm_args(s: Settings, dir: str, assets: str, node: str, initramfs: str) -> Vec<str> {
+pub fn vmm_args(s: Settings, dir: str, assets: str, bin: str, initramfs: str) -> Vec<str> {
     let forwards = "127.0.0.1:${s.port}:6443"
     for p in s.publish { forwards.push(",127.0.0.1:$p") }
     [
-        "--kernel", "$assets/Image"
+        "--kernel", "$bin/kernel"
         "--initrd", initramfs.clone()
-        // The guest caches the shared disks, so macOS need not.
-        "--disk", "$assets/base.img:ro:nocache,$dir/data.img,$node:ro:nocache,$assets/control-plane.img:ro:nocache,$dir/mailbox.img"
+        // The programs of the node, with Kubernetes as one process (kube/).
+        "--pmem", "$bin/programs.img"
+        // The guest caches the shared disk, so macOS need not.
+        "--disk", "$assets/base.img:ro:nocache,$dir/data.img,$dir/mailbox.img"
         "--console-log", "$dir/console.log,max=8M,keep=1"
         "--mem", "${s.memory}"
         "--cpus", "${s.cpus}"
@@ -127,13 +129,13 @@ pub fn start(name: str) needs { Host } fails { Problem, std.sys.IoError } {
     let shared = assets(home()?)?
     let bin = programs()?
     let initrd = initramfs(shared, "$bin/blood-k8s-init")?
-    // The programs of the node, with Kubernetes as one process (kube/).
-    let node = "$bin/node.img"
-    if !std.sys.Fs.exists(node)? { fail Problem { why: "there is no $node: build it with scripts/kube.sh" } }
+    for (file, script) in [("kernel", "kernel.sh"), ("programs.img", "kube.sh")] {
+        if !std.sys.Fs.exists("$bin/$file")? { fail Problem { why: "there is no $bin/$file: build it with scripts/$script" } }
+    }
     let blank: Vec<u8> = [0u8 for _ in 0..plan.MAILBOX_SIZE]
     std.sys.Fs.write("$dir/mailbox.img", blank)?
     let args: Vec<str> = ["$bin/bend-vmm"]
-    args.append_move(vmm_args(s, dir, shared, node, initrd))
+    args.append_move(vmm_args(s, dir, shared, bin, initrd))
     let log = "$dir/vmm.log"
     std.sys.Fs.write(log, [])?
     say("starting $name")

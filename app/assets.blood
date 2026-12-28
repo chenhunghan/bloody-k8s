@@ -1,4 +1,4 @@
-/// The guest's kernel and disks: downloaded once, checked, and shared
+/// The guest's disks: downloaded once, checked, and shared
 /// read-only by every cluster.
 namespace app
 
@@ -13,13 +13,10 @@ struct Asset {
     digest: str
 }
 
-const ASSETS: [Asset; 6] = [
-    Asset { file: "Image", digest: "44f08c651d4b18c322fa35cfbd124ec487d20d1d691313f5c093cdc7d28b9a34" }
+const ASSETS: [Asset; 3] = [
     Asset { file: "vk8s.cpio", digest: "965d8503114953f01d0a8e55bba56b4bb6c36e0f3ef661414a091349eb6647a9" }
     Asset { file: "base.img", digest: "1f32a317f815bab8c3f889c7aa66cec66e1b501aa85d2bd41ba8a7b75fe18938" }
     Asset { file: "data.img", digest: "bd58f997343f7cfc4c8844b463e083928de790888e4e0022dfd7aadc5547a6fc" }
-    Asset { file: "node.img", digest: "7b3bb26f26867b221ac3b849fe7b004405449940fc7d6cc16f75824a3018677e" }
-    Asset { file: "control-plane.img", digest: "dde5389f92f1f94da0202c893634ed633c5e0db6c5f1016857b9ac3f6bddf09a" }
 ]
 
 fn digest_of(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -47,7 +44,7 @@ fn assets(home: str) -> str needs { Host } fails { Problem, std.sys.IoError } {
     let missing: Vec<Asset> = []
     for a in ASSETS { if !std.sys.Fs.exists("$dir/${a.file}")? { missing.push(a.clone()) } }
     if missing.is_empty() { return dir }
-    say("downloading the guest's kernel and disks (about 50 MB, once)")
+    say("downloading the guest's disks (about 7 MB, once)")
     let work = "$dir/new"
     if std.sys.Fs.exists(work)? { std.sys.Fs.remove_tree(work)? }
     std.sys.Fs.make_dir_all(work)?

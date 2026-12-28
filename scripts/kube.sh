@@ -1,51 +1,43 @@
 #!/bin/sh
-# Makes out/node.img: the node disk of the pinned release with Kubernetes as
-# the one process of kube/one.go. Kubernetes is built in a blood-k8s cluster
-# named kube-build, which keeps macOS from seeing its 30,000 files. The cluster
-# stays for the next build, which takes seconds; `out/blood-k8s delete
-# kube-build` removes it.
+# Makes out/programs.img: what runs on the node, with Kubernetes as the one
+# process of kube/one.go. The rest (containerd, runc, the CNI plugins) comes from
+# a bend-vk8s release. The first build takes about four minutes, one after a
+# change to kube/ takes seconds.
 # Needs Bend and a checkout of bend-vk8s ($BEND_VK8S, or ~/bend-vk8s), whose
-# host/multicall.bend prepares the source, and brew install squashfs.
+# host/multicall.bend prepares the source, and brew install squashfs erofs-utils.
 set -eu
 cd "$(dirname "$0")/.."
-root=$PWD
-source=${BEND_VK8S:-$HOME/bend-vk8s}
+. scripts/pod.sh builder golang:1.26-bookworm
 commit=29613e0
-home=${BLOOD_K8S_HOME:-$HOME/.blood-k8s}
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-export KUBECONFIG="$work/kubeconfig"
+release=https://github.com/chenhunghan/bend-vk8s/releases/download/v1.36.6-b10d09b0
+node=7b3bb26f26867b221ac3b849fe7b004405449940fc7d6cc16f75824a3018677e
 
-if [ ! -d "$home/clusters/kube-build" ]; then out/blood-k8s create kube-build --cpus 8 --memory 12288
-elif ! out/blood-k8s list | grep -q '^kube-build[[:space:]]*running'; then out/blood-k8s start kube-build; fi
-cp "$home/clusters/kube-build/kubeconfig.yaml" "$KUBECONFIG"
-kubectl apply -f - <<POD
-apiVersion: v1
-kind: Pod
-metadata: {name: builder}
-spec:
-  terminationGracePeriodSeconds: 0
-  containers:
-  - {name: c, image: "golang:1.26-bookworm", command: [sleep, infinity], volumeMounts: [{name: w, mountPath: /w}]}
-  volumes: [{name: w, hostPath: {path: /var/lib/blood-k8s/volumes/w, type: DirectoryOrCreate}}]
-POD
-kubectl wait --for=condition=Ready pod/builder --timeout=300s
-
-mkdir "$work/in"
-git clone -q --no-checkout "$source" "$work/vk8s"
+mkdir "$work/in" "$work/repo"
+git clone -q --no-checkout "${BEND_VK8S:-$HOME/bend-vk8s}" "$work/vk8s"
 git -C "$work/vk8s" archive -o "$work/in/repo.tar" "$commit" host scripts/guest src/guest
-mkdir "$work/repo"
 tar -xf "$work/in/repo.tar" -C "$work/repo"
 (cd "$work/repo" && bend host/multicall.bend -o "$work/in/multicall.c")
 cp kube/* "$work/in/"
-tar -C "$work/in" -cf - . | kubectl exec -i builder -- tar -C /w -xf -
-kubectl exec builder -- bash /w/build.sh /w
+tar -C "$work/in" -cf - . | pod tar -C /w -xf -
+pod bash /w/build.sh /w
 
-unsquashfs -q -n -d "$work/node" "$home"/assets/*/node.img
-kubectl exec builder -- gzip -1c /w/kube-one | gunzip > "$work/node/kubelet"
-chmod 755 "$work/node/kubelet"
-rm -f "$work/node.img"
-mksquashfs "$work/node" "$work/node.img" -comp xz -Xbcj arm64 -b 1M -no-fragments -no-xattrs -all-root \
-  -all-time 0 -mkfs-time 0 -no-exports -quiet -no-progress
-mv "$work/node.img" "$root/out/node.img"
-ls -l "$root/out/node.img"
+if ! echo "$node  out/node.tgz" | shasum -a 256 -c - >/dev/null 2>&1; then
+  curl -fsSL --retry 3 -o out/node.tgz "$release/node.img.tgz"
+  echo "$node  out/node.tgz" | shasum -a 256 -c -
+fi
+tar -xzf out/node.tgz -C "$work" node.img
+unsquashfs -q -n -d "$work/programs" "$work/node.img"
+# What only bend-vk8s uses.
+rm -f "$work"/programs/kine "$work"/programs/etcdctl "$work"/programs/vk8s-*
+pod gzip -1c /w/kube-one | gunzip > "$work/programs/kubelet"
+ln -sf kubelet "$work/programs/kubectl"
+chmod 755 "$work/programs/kubelet"
+# Not compressed, and each file in whole pages of its own: the guest maps them
+# in place. The VMM takes whole units of 2 MiB.
+mkfs.erofs --quiet -b4096 -T0 --all-root -x-1 -Enoinline_data -U clear "$work/programs.img" "$work/programs"
+size=$(stat -f %z "$work/programs.img")
+truncate -s $(((size + 2097151) / 2097152 * 2097152)) "$work/programs.img"
+# macOS keeps the file compressed on its disk, which a mapping doesn't notice.
+ditto --noclone --hfsCompression "$work/programs.img" out/programs.new
+mv out/programs.new out/programs.img
+echo "out/programs.img: $(du -m out/programs.img | cut -f1) MiB on disk"

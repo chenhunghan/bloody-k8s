@@ -1,0 +1,26 @@
+# What blood-k8s changes in bend-vk8s's kernel.
+
+# Run the node's programs in place, from memory the host maps from a file:
+# a pmem-region of the device tree, with EROFS on it.
+CONFIG_MEMORY_HOTPLUG=y
+CONFIG_MEMORY_HOTREMOVE=y
+CONFIG_ZONE_DEVICE=y
+CONFIG_ARM64_PMEM=y
+CONFIG_LIBNVDIMM=y
+CONFIG_OF_PMEM=y
+CONFIG_BLK_DEV_PMEM=y
+CONFIG_BTT=n
+# Without BTT or this, the pmem driver refuses every device.
+CONFIG_NVDIMM_PFN=y
+CONFIG_NVDIMM_DAX=n
+CONFIG_DAX=y
+CONFIG_FS_DAX=y
+CONFIG_EROFS_FS=y
+CONFIG_TRANSPARENT_HUGEPAGE=y
+CONFIG_TRANSPARENT_HUGEPAGE_MADVISE=y
+
+# iptables here works on nf_tables, and has only its targets from these.
+CONFIG_IP_NF_IPTABLES=y
+CONFIG_IP6_NF_IPTABLES=y
+CONFIG_IP_NF_IPTABLES_LEGACY=n
+CONFIG_IP6_NF_IPTABLES_LEGACY=n

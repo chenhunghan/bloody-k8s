@@ -1,0 +1,8 @@
+rng-core virtio-rng virtio_balloon virtio_input evdev
+llc stp bridge br_netfilter veth
+nf_defrag_ipv6 nf_defrag_ipv4 nf_conntrack nf_conntrack_netlink nfnetlink_acct nf_nat nf_tables
+x_tables nft_compat nft_chain_nat nft_ct nft_masq nft_log nft_limit nft_redir nft_reject
+nf_reject_ipv4 nft_reject_ipv4 nf_reject_ipv6 nft_reject_ipv6 nfnetlink_log
+xt_conntrack xt_MASQUERADE xt_addrtype xt_comment xt_mark xt_multiport xt_nat xt_tcpudp xt_statistic
+xt_nfacct xt_recent xt_physdev xt_set xt_NFLOG xt_limit ip_set ip_set_hash_ip ip_set_hash_net
+ipt_REJECT ip6t_REJECT

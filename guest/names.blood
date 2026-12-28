@@ -1,0 +1,255 @@
+/// The cluster's DNS server. It runs in a pod, so that network policies can
+/// select it, from the program that is PID 1 of the node: the node has that in
+/// memory already.
+namespace guest
+
+pub bundle Network = { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.sys.Random, Linux }
+
+const POLL_OUT: i16 = 4
+/// How long to keep a connection, or a question to the resolver.
+const PATIENCE: u64 = 10 * SECOND
+const MAX_STREAMS: u64 = 200
+const MAX_WAITING: u64 = 1000
+/// The longest message, after its length.
+const MESSAGE: u64 = 65537
+
+/// A question by UDP that the resolver has.
+struct Waiting { client: std.sys.SocketAddr, question: Vec<u8>, follow: bool, since: u64 }
+
+enum Role {
+    /// Asks questions, each after its length.
+    Client
+    /// The resolver, about a question of the client with that number.
+    Resolver { client: u64, question: Vec<u8>, follow: bool }
+    /// The kubelet, which asks by HTTP whether this works.
+    Probe
+}
+
+struct Stream {
+    number: u64
+    fd: i32
+    role: Role
+    got: std.bytes.Bytes = std.bytes.Bytes.new()
+    send: std.bytes.Bytes = std.bytes.Bytes.new()
+    since: u64
+    done: bool = false
+}
+
+struct Names {
+    file: str
+    resolver: std.sys.SocketAddr
+    zone: dns.Zone
+    /// Which file the zone was read from.
+    inode: u64 = 0
+    written: i64 = 0
+    waiting: Map<u64, Waiting> = Map.new()
+    streams: Vec<Stream> = []
+    turn: u64 = 0
+}
+
+/// Reads the names again if there is a new file. Looking at every question
+/// costs less than being told of changes nobody asks about.
+fn Names.refresh(mut n: Names) -> bool needs { std.sys.Fs } {
+    let now = std.sys.Fs.stat(n.file) ?? { return false }
+    if now.inode != n.inode || now.modified.ns != n.written {
+        n.zone = dns.zone(std.sys.Fs.read_text(n.file) ?? { return false })
+        n.inode = now.inode
+        n.written = now.modified.ns
+    }
+    true
+}
+
+fn Names.answer(mut n: Names, m: [u8]) -> dns.Verdict needs { std.sys.Fs } {
+    let _ = n.refresh()
+    n.turn += 1
+    n.zone.answer(m, n.turn)
+}
+
+fn with_length(m: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(m.len() + 2)
+    out.push_u16_be(m.len().to_u16())
+    out.push_bytes(m)
+    out
+}
+
+/// Whether `reply` answers `ask`.
+fn answers(reply: [u8], ask: [u8]) -> bool {
+    if reply.len() < 12 || reply[2] & 0x80 == 0 { return false }
+    // The same question, but for the answer's flags.
+    let q = dns.query(ask) ?? { return false }
+    reply.len() >= q.end && std.bytes.eq(reply[12..q.end], ask[12..q.end])
+}
+
+/// A question by UDP.
+fn Names.asked(mut n: Names, clients: std.os.Fd, resolver: std.os.Fd) needs { Network } fails { std.sys.IoError, std.os.Errno } {
+    let m = std.bytes.Bytes.new()
+    let from = std.sys.Net.recv_from(clients, mut m, 4096)?
+    let follow = false
+    let ask = match n.answer(m) {
+        .Ignore => return
+        .Answer { message } => {
+            let _ = std.sys.Net.send_to(clients, from.addr, dns.datagram(m, message))?
+            return
+        }
+        .Forward => m.view_of().to_vec()
+        .Follow { ask } => { follow = true; ask }
+    }
+    let now = std.sys.Clock.now()
+    if n.waiting.len() >= MAX_WAITING {
+        let kept: Map<u64, Waiting> = Map.new()
+        for id in n.waiting.keys_view() {
+            if n.waiting.lookup(id) is .Some(w) { if now - w.since < PATIENCE { kept.insert(id, w) } }
+        }
+        n.waiting = kept
+        if n.waiting.len() >= MAX_WAITING { return }
+    }
+    let id = std.bytes.load_u16_be(std.sys.Random.bytes(2)?, 0)
+    ask[0] = (id >> 8).to_u8()
+    ask[1] = (id & 255).to_u8()
+    n.waiting.insert(id.to_u64(), Waiting { client: from.addr, question: m.into_vec(), follow, since: now })
+    let _ = std.sys.Net.send_to(resolver, n.resolver, ask)?
+}
+
+/// An answer of the resolver by UDP.
+fn Names.told(mut n: Names, clients: std.os.Fd, resolver: std.os.Fd) needs { Network } fails { std.sys.IoError } {
+    let m = std.bytes.Bytes.new()
+    let from = std.sys.Net.recv_from(resolver, mut m, 65535)?
+    if from.addr != n.resolver || m.len() < 12 { return }
+    let id = std.bytes.load_u16_be(m, 0).to_u64()
+    let w = n.waiting.lookup(id) ?? { return }
+    if w.follow {
+        let _ = n.waiting.remove(id)
+        let _ = std.sys.Net.send_to(clients, w.client, dns.datagram(w.question, dns.outside(w.question, m)))?
+        return
+    }
+    if !answers(m, w.question) { return }
+    let _ = n.waiting.remove(id)
+    m.set(0, w.question[0])
+    m.set(1, w.question[1])
+    let _ = std.sys.Net.send_to(clients, w.client, m)?
+}
+
+fn Names.connected(mut n: Names, listener: std.os.Fd, move role: Role) needs { Network } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept_nonblocking(listener)?
+    if n.streams.len() >= MAX_STREAMS {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    n.turn += 1
+    n.streams.push(Stream { number: n.turn, fd: std.os.into_raw(move fd), role, since: std.sys.Clock.now() })
+}
+
+/// Answers the questions stream `i` has asked in full.
+fn Names.serve(mut n: Names, i: u64) needs { Network } fails { std.sys.IoError } {
+    while n.streams[i].got.len() >= 2 {
+        let end = 2 + std.bytes.load_u16_be(n.streams[i].got, 0).to_u64()
+        if n.streams[i].got.len() < end { return }
+        let m = n.streams[i].got.view_of()[2..end].to_vec()
+        n.streams[i].got.consume(end)
+        let follow = false
+        let ask = match n.answer(m) {
+            .Ignore => { n.streams[i].done = true; return }
+            .Answer { message } => {
+                n.streams[i].send.push_bytes(with_length(message))
+                continue
+            }
+            .Forward => m.clone()
+            .Follow { ask } => { follow = true; ask }
+        }
+        if n.streams.len() >= MAX_STREAMS { return }
+        let started = std.sys.Net.connect_start(n.resolver)?
+        n.turn += 1
+        let fd = match move started {
+            .Connected { fd } => std.os.into_raw(move fd)
+            .InProgress { fd } => std.os.into_raw(move fd)
+        }
+        let role = Role.Resolver { client: n.streams[i].number, question: m, follow }
+        n.streams.push(Stream { number: n.turn, fd, role, send: with_length(ask), since: std.sys.Clock.now() })
+    }
+}
+
+/// Stream `i` has something to read, or has ended.
+fn Names.heard(mut n: Names, i: u64) needs { Network } fails { std.sys.IoError } {
+    let chunk: [u8; 4096] = [0; 4096]
+    let got = Linux.read(n.streams[i].fd, mut chunk)
+    if got <= 0 || n.streams[i].got.len() > MESSAGE {
+        n.streams[i].done = true
+        return
+    }
+    n.streams[i].got.push_bytes(chunk[0..got.to_u64()])
+    match n.streams[i].role.clone() {
+        .Client => n.serve(i)?
+        .Probe => {
+            let asked = n.streams[i].got.to_str() ?? ""
+            if asked.contains("\r\n\r\n") { n.streams[i].send.push_str("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok") }
+        }
+        .Resolver { client, question, follow } => {
+            let all = n.streams[i].got.view_of().to_vec()
+            if all.len() < 2 || all.len() < 2 + std.bytes.load_u16_be(all, 0).to_u64() { return }
+            n.streams[i].done = true
+            let reply: Vec<u8> = if follow { dns.outside(question, all.view_of()[2..all.len()]) } else { all.view_of()[2..all.len()].to_vec() }
+            for j in 0..n.streams.len() { if n.streams[j].number == client { n.streams[j].send.push_bytes(with_length(reply)) } }
+        }
+    }
+}
+
+/// Sends what stream `i` still has to say.
+fn Names.speak(mut n: Names, i: u64) needs { Network } {
+    let sent = Linux.write(n.streams[i].fd, n.streams[i].send)
+    if sent <= 0 {
+        n.streams[i].done = true
+        return
+    }
+    n.streams[i].send.consume(sent.to_u64())
+    if n.streams[i].send.is_empty() && n.streams[i].role is .Probe { n.streams[i].done = true }
+}
+
+fn Names.drop_done(mut n: Names) needs { Network } {
+    let now = std.sys.Clock.now()
+    let kept: Vec<Stream> = []
+    while n.streams.len() > 0 {
+        let s = n.streams.pop() ?? { break }
+        if s.done || now - s.since > PATIENCE { let _ = Linux.close(s.fd) } else { kept.push(move s) }
+    }
+    n.streams = kept
+}
+
+/// Serves the names in `file` on `port`, and asks `resolver` about all others.
+/// Listens only once there is a file, so whoever connects gets an answer.
+pub fn serve_names(file: str, port: u16, resolver: str) needs { Network } fails { std.sys.IoError, std.Malformed } {
+    let n = Names { file: file.clone(), resolver: std.sys.SocketAddr.parse("$resolver:53")?, zone: dns.zone("") }
+    while !n.refresh() { std.sys.Clock.sleep(std.time.millis(50)) }
+    let any = std.sys.SocketAddr.unspecified(port)
+    let clients = std.sys.bind_udp(any)?
+    defer std.sys.Net.close_quiet(move clients)
+    let outside = std.sys.bind_udp(std.sys.SocketAddr.unspecified(0))?
+    defer std.sys.Net.close_quiet(move outside)
+    let streams = std.sys.Net.listen(any, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move streams)
+    let probes = std.sys.Net.listen(any.with_port(8080), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move probes)
+    std.sys.Net.set_nonblocking(clients, true)?
+    std.sys.Net.set_nonblocking(outside, true)?
+    std.sys.Net.set_nonblocking(streams, true)?
+    std.sys.Net.set_nonblocking(probes, true)?
+    let sockets = [clients.borrow().raw_fd(), outside.borrow().raw_fd(), streams.borrow().raw_fd(), probes.borrow().raw_fd()]
+    loop {
+        let fds: Vec<PollFd> = [PollFd { fd, events: POLL_IN, revents: 0 } for fd in sockets]
+        for s in n.streams { fds.push(PollFd { fd: s.fd, events: if s.send.is_empty() { POLL_IN } else { POLL_OUT }, revents: 0 }) }
+        let known = n.streams.len()
+        // With nobody connected there is nothing to give up on.
+        if Linux.poll(mut fds.slice_mut(0, fds.len()), if known > 0 { 1000 } else { -1 }) < 0 { return }
+        // A failure concerns one client, which asks again.
+        for i in 0..known {
+            if fds[i + 4].revents == 0 { continue }
+            if n.streams[i].send.is_empty() {
+                if (try n.heard(i)) is .Err(_) { n.streams[i].done = true }
+            } else { n.speak(i) }
+        }
+        if fds[0].revents != 0 { let _: Option<()> = try n.asked(clients, outside) }
+        if fds[1].revents != 0 { let _ = try n.told(clients, outside) }
+        if fds[2].revents != 0 { let _ = try n.connected(streams, .Client) }
+        if fds[3].revents != 0 { let _ = try n.connected(probes, .Probe) }
+        if known > 0 { n.drop_done() }
+    }
+}

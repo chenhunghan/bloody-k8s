@@ -125,3 +125,7 @@ pub fn policy_flags(c: Cluster) -> Vec<str> {
         "--health-port=0"
     ]
 }
+
+/// The file of the cluster's names for the DNS server, and who reads them from
+/// the API.
+pub fn names_flags() -> Vec<str> { ["$PKI/kubelet.conf", "$NAMES/names"] }

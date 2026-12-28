@@ -114,6 +114,7 @@ func one(dir string) error {
 		{"kube-controller-manager", true, runControllers},
 		{"kubelet", false, func(a []string) error { return execute(kubelet.NewKubeletCommand(ctx), a) }},
 		{"kube-proxy", true, func(a []string) error { return execute(proxy.NewProxyCommand(), a) }},
+		{"names", true, names},
 		{"kube-router", true, router},
 	}
 	defer func() {

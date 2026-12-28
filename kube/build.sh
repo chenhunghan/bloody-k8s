@@ -22,18 +22,17 @@ if [ ! -x multicall ]; then
 fi
 tree=$PWD/work/kubernetes-$KUBERNETES
 if [ ! -e ready ]; then
-  # bend-vk8s's changes to Kubernetes, and its way to link kube-router and
-  # CoreDNS into the same program. It checks each source it changes.
-  rm -rf work dns kine
-  mkdir dns
-  (cd repo && ../multicall shared-source ../k8s.tgz ../work && ../multicall dns-source "$tree" ../dns && ../multicall kine-source ../kine.tgz ../kine)
+  # bend-vk8s's changes to Kubernetes, and its way to link kube-router into
+  # the same program. It checks each source it changes.
+  rm -rf work kine
+  (cd repo && ../multicall shared-source ../k8s.tgz ../work && ../multicall kine-source ../kine.tgz ../kine)
   (cd "kine/kine-$KINE" && GOFLAGS=-mod=readonly GOOS=linux GOARCH=arm64 CGO_ENABLED=1 \
     go list -deps -f '{{if not .Standard}}{{.ImportPath}} {{.Dir}}{{end}}' ./pkg/endpoint) > kine.packages
   python3 vendor.py "$tree" kine.packages
   touch ready
 fi
-cp one.go "$tree/cmd/vk8s-multicall/one.go"
-python3 patch.py "$tree" dns/dns/entry/main.go
+cp one.go names.go "$tree/cmd/vk8s-multicall/"
+python3 patch.py "$tree" "$tree/cmd/vk8s-multicall/main.go"
 
 export GOENV=off GOFLAGS= GOPROXY=off GOOS=linux GOARCH=arm64 GOCACHE=$PWD/objects CGO_ENABLED=1
 export CC="zig cc -target aarch64-linux-musl -dynamic" CGO_CFLAGS="$(cat kine/cflags) -O2" CGO_LDFLAGS="-O2 -g0"
@@ -49,6 +48,6 @@ LINK
 chmod +x "$out/link"
 flags=$(sed 's/-linkmode=internal/-linkmode=external/' "$out/work/ldflags")
 go build -mod=vendor -buildvcs=false -trimpath -tags=selinux,notest,grpcnotrace,datadog.no_waf \
-  "-ldflags=$flags -I /lib/ld-musl-aarch64.so.1 -extld=$out/link -extldflags=-s" -overlay="$out/dns/dns/overlay.json" \
+  "-ldflags=$flags -I /lib/ld-musl-aarch64.so.1 -extld=$out/link -extldflags=-s" \
   -gcflags=all=-l -gcflags=std= -o "$out/kube-one" ./cmd/vk8s-multicall
 sha256sum "$out/kube-one"

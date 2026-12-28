@@ -1,0 +1,80 @@
+/// The names of a cluster. The Kubernetes process writes them to a file, one
+/// record per line (see kube/dns.go), and this answers queries from it.
+namespace dns
+
+/// The domain of the cluster.
+pub const DOMAIN: str = "cluster.local"
+
+pub enum Record {
+    A { ip: u32 }
+    Srv { port: u16, target: str }
+    Ptr { target: str }
+    Cname { target: str }
+}
+
+pub struct Zone {
+    /// A name with no records is one that exists, such as a namespace.
+    names: Map<str, Vec<Record>>
+}
+
+fn Zone.add(mut z: Zone, name: str) {
+    // The names above it exist too, up to the domain.
+    let rest = name.clone()
+    while !z.names.contains(rest) {
+        z.names.insert(rest.clone(), [])
+        let dot = rest.find(".") ?? { return }
+        rest = rest[dot + 1..].clone()
+    }
+}
+
+fn record(words: Vec<str>) -> Option<Record> {
+    if words.len() < 3 { return .None }
+    match words[0] {
+        "A" => match try std.sys.Ipv4Addr.parse(words[2]) {
+            .Ok(ip) => .Some(.A { ip: ip.bits() })
+            .Err(_) => .None
+        }
+        "SRV" => if words.len() == 4 { .Some(.Srv { port: (std.text.parse_u64(words[2]) ?? 0).to_u16(), target: words[3].clone() }) } else { .None }
+        "PTR" => .Some(.Ptr { target: words[2].clone() })
+        "CNAME" => .Some(.Cname { target: words[2].clone() })
+        _ => .None
+    }
+}
+
+/// Reads the file. A line it doesn't know is skipped.
+pub fn zone(text: str) -> Zone {
+    let z = Zone { names: Map.new() }
+    z.add(DOMAIN)
+    for line in text.split("\n") {
+        let words = line.clone().split_whitespace()
+        if words.len() < 2 { continue }
+        z.add(words[1])
+        if record(words) is .Some(r) {
+            let records = z.names.remove(words[1]) ?? []
+            records.push(move r)
+            z.names.insert(words[1].clone(), move records)
+        }
+    }
+    z
+}
+
+/// A pod's address in its name: 10-244-0-5.default.pod.cluster.local.
+fn Zone.pod(z: Zone, name: str) -> Option<u32> {
+    let suffix = ".pod.$DOMAIN"
+    if !name.ends_with(suffix) { return .None }
+    let rest = name[..name.len() - suffix.len()].clone()
+    let dot = rest.find(".") ?? { return .None }
+    if !z.names.contains("${rest[dot + 1..]}.svc.$DOMAIN") { return .None }
+    let address = rest[..dot].clone().replace("-", ".")
+    match try std.sys.Ipv4Addr.parse(address) {
+        .Ok(ip) => .Some(ip.bits())
+        .Err(_) => .None
+    }
+}
+
+/// The records of `name`, or nothing if there is no such name.
+pub fn Zone.find(z: Zone, name: str) -> Option<Vec<Record>> {
+    if z.names.get_view(name) is .Some(records) { return .Some(records.to_owned()) }
+    if z.pod(name) is .Some(ip) { return .Some([.A { ip }]) }
+    .None
+}

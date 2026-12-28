@@ -1,0 +1,300 @@
+/// DNS messages (RFC 1035): what a client asks, and what to tell it.
+namespace dns
+
+const HEADER: u64 = 12
+const A: u16 = 1
+const CNAME: u16 = 5
+const SOA: u16 = 6
+const PTR: u16 = 12
+const TXT: u16 = 16
+const OPT: u16 = 41
+const SRV: u16 = 33
+const ANY: u16 = 255
+/// How long a client may remember an answer about the cluster, in seconds.
+const TTL: u32 = 5
+/// The largest answer that crosses any network in one piece.
+const DATAGRAM: u64 = 1232
+
+const NAME_ERROR: u16 = 3
+const NOT_IMPLEMENTED: u16 = 4
+
+pub struct Query {
+    /// In lower case, without the last dot.
+    name: str
+    kind: u16
+    /// Where the question ends.
+    end: u64
+    /// The longest answer the client takes by UDP.
+    limit: u64 = 512
+    /// Whether it speaks EDNS, and so must be answered in it.
+    extended: bool = false
+}
+
+/// What to do with a message.
+pub enum Verdict {
+    Answer { message: Vec<u8> }
+    /// Not a name of the cluster: the resolver outside knows.
+    Forward
+    /// The name stands for one outside, which `ask` asks the resolver about.
+    /// `outside` makes the answer.
+    Follow { ask: Vec<u8> }
+    Ignore
+}
+
+/// Reads the name at `at`. Returns it, and where it ends.
+fn read_name(m: [u8], at: u64) -> Option<(str, u64)> {
+    let name = std.bytes.Bytes.new()
+    let here = at
+    let end: u64 = 0
+    // A name may go on elsewhere in the message, which must not go on for ever.
+    for _ in 0..128 {
+        if here >= m.len() { return .None }
+        let len = m[here].to_u64()
+        if len >= 0xc0 {
+            if here + 1 >= m.len() { return .None }
+            if end == 0 { end = here + 2 }
+            here = (len & 0x3f) << 8 | m[here + 1].to_u64()
+            continue
+        }
+        if len == 0 {
+            if end == 0 { end = here + 1 }
+            match try name.to_str() {
+                .Ok(text) => return .Some((text, end))
+                .Err(_) => return .None
+            }
+        }
+        if len > 63 || here + 1 + len > m.len() { return .None }
+        if !name.is_empty() { name.push_byte('.') }
+        for i in here + 1..here + 1 + len {
+            let c = m[i]
+            name.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        }
+        here += 1 + len
+    }
+    .None
+}
+
+fn write_name(mut out: std.bytes.Bytes, name: str) {
+    for label in name.split(".") {
+        if label.is_empty() || label.len() > 63 { continue }
+        out.push_byte(label.len().to_u8())
+        out.push_str(label)
+    }
+    out.push_byte(0)
+}
+
+/// Reads a message that asks one question.
+pub fn query(m: [u8]) -> Option<Query> {
+    if m.len() < HEADER || m[2] & 0x80 != 0 || std.bytes.load_u16_be(m, 4) != 1 { return .None }
+    let (name, after) = read_name(m, HEADER) ?? { return .None }
+    if after + 4 > m.len() { return .None }
+    let q = Query { name, kind: std.bytes.load_u16_be(m, after), end: after + 4 }
+    // With nothing else in it, the EDNS record comes right after the question.
+    let bare = std.bytes.load_u32_be(m, 6) == 0 && std.bytes.load_u16_be(m, 10) > 0
+    if bare && q.end + 11 <= m.len() && m[q.end] == 0 && std.bytes.load_u16_be(m, q.end + 1) == OPT {
+        q.extended = true
+        q.limit = std.num.clamp(std.bytes.load_u16_be(m, q.end + 3).to_u64(), 512, DATAGRAM)
+    }
+    .Some(q)
+}
+
+/// The start of an answer to the message `m`: its header and its question.
+fn begin(m: [u8], q: Query, code: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_bytes(m[0..2])
+    // An answer, with authority, from one that can ask others.
+    out.push_u16_be(0x8480 | (m[2].to_u16() & 0x79) << 8 | code)
+    out.push_u16_be(1)
+    out.push_u16_be(0)
+    out.push_u32_be(0)
+    out.push_bytes(m[HEADER..q.end])
+    out
+}
+
+/// A record of the name asked for, or of another. Its data follows.
+fn head(mut out: std.bytes.Bytes, owner: Option<str>, kind: u16, ttl: u32) -> u64 {
+    match owner {
+        .None => out.push_u16_be(0xc000 | HEADER.to_u16())
+        .Some(name) => write_name(mut out, name)
+    }
+    out.push_u16_be(kind)
+    out.push_u16_be(1)
+    out.push_u32_be(ttl)
+    out.push_u16_be(0)
+    out.len()
+}
+
+fn finish(mut out: std.bytes.Bytes, start: u64) { out.put_u16_be(start - 2, (out.len() - start).to_u16()) }
+
+fn write_record(mut out: std.bytes.Bytes, owner: Option<str>, r: Record) {
+    match r {
+        .A { ip } => {
+            let at = head(mut out, owner, A, TTL)
+            out.push_u32_be(ip)
+            finish(mut out, at)
+        }
+        .Srv { port, target } => {
+            let at = head(mut out, owner, SRV, TTL)
+            out.push_u16_be(0)
+            out.push_u16_be(100)
+            out.push_u16_be(port)
+            write_name(mut out, target)
+            finish(mut out, at)
+        }
+        .Ptr { target } => {
+            let at = head(mut out, owner, PTR, TTL)
+            write_name(mut out, target)
+            finish(mut out, at)
+        }
+        .Cname { target } => {
+            let at = head(mut out, owner, CNAME, TTL)
+            write_name(mut out, target)
+            finish(mut out, at)
+        }
+    }
+}
+
+fn Record.is(r: Record, kind: u16) -> bool {
+    let own = match r {
+        .A { .. } => A
+        .Srv { .. } => SRV
+        .Ptr { .. } => PTR
+        .Cname { .. } => CNAME
+    }
+    kind == own || kind == ANY
+}
+
+/// Tells who has authority, which says how long to remember that there is no
+/// answer.
+fn write_authority(mut out: std.bytes.Bytes) {
+    let at = head(mut out, .Some(DOMAIN), SOA, TTL)
+    write_name(mut out, "ns.dns.$DOMAIN")
+    write_name(mut out, "hostmaster.$DOMAIN")
+    for n in [1u32, 7200, 1800, 86400, TTL] { out.push_u32_be(n) }
+    finish(mut out, at)
+}
+
+fn close(move out: std.bytes.Bytes, q: Query, answers: u64, authorities: u16) -> Vec<u8> {
+    out.put_u16_be(6, answers.to_u16())
+    out.put_u16_be(8, authorities)
+    if q.extended {
+        out.put_u16_be(10, 1)
+        out.push_byte(0)
+        out.push_u16_be(OPT)
+        out.push_u16_be(DATAGRAM.to_u16())
+        out.push_u32_be(0)
+        out.push_u16_be(0)
+    }
+    out.into_vec()
+}
+
+fn refuse(m: [u8], q: Query, code: u16) -> Verdict {
+    let out = begin(m, q, code)
+    write_authority(mut out)
+    .Answer { message: close(move out, q, 0, 1) }
+}
+
+/// What to do with the message `m`. Clients take the first address of several,
+/// so `turn` says which one comes first.
+pub fn Zone.answer(z: Zone, m: [u8], turn: u64) -> Verdict {
+    let q = query(m) ?? { return .Ignore }
+    let inside = q.name == DOMAIN || q.name.ends_with(".$DOMAIN")
+    if m[2] & 0x78 != 0 { return refuse(m, q, NOT_IMPLEMENTED) }
+    if q.name == "dns-version.$DOMAIN" && q.kind == TXT {
+        let out = begin(m, q, 0)
+        let at = head(mut out, .None, TXT, TTL)
+        out.push_byte(5)
+        out.push_str("1.1.0")
+        finish(mut out, at)
+        return .Answer { message: close(move out, q, 1, 0) }
+    }
+    let records = z.find(q.name) ?? {
+        // Addresses outside have names too.
+        return if inside { refuse(m, q, NAME_ERROR) } else { .Forward }
+    }
+    if !inside && records.is_empty() { return .Forward }
+    let out = begin(m, q, 0)
+    let answers: u64 = 0
+    let owner: Option<str> = .None
+    if records.len() == 1 && q.kind != CNAME {
+        if records[0] is .Cname { target } {
+            if z.find(target) is .Some(there) {
+                write_record(mut out, .None, records[0])
+                answers += 1
+                owner = .Some(target.clone())
+                records = there
+            } else if target.ends_with(".$DOMAIN") {
+                write_record(mut out, .None, records[0])
+                return .Answer { message: close(move out, q, 1, 0) }
+            } else {
+                return .Follow { ask: ask(m, target, q.kind) }
+            }
+        }
+    }
+    for i in 0..records.len() {
+        let r = records[(i + turn) % records.len()].clone()
+        if !r.is(q.kind) { continue }
+        write_record(mut out, owner, r)
+        answers += 1
+    }
+    if answers == 0 { return refuse(m, q, 0) }
+    .Answer { message: close(move out, q, answers, 0) }
+}
+
+/// Asks about `name` what the message `m` asks about its own.
+fn ask(m: [u8], name: str, kind: u16) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(m[0..2])
+    out.push_u16_be(0x0100)
+    out.push_u16_be(1)
+    out.push_u32_be(0)
+    out.push_u16_be(0)
+    write_name(mut out, name)
+    out.push_u16_be(kind)
+    out.push_u16_be(1)
+    out.into_vec()
+}
+
+/// Answers `m`, which asks about a name that stands for one outside, from what
+/// the resolver said about that one.
+pub fn outside(m: [u8], reply: [u8]) -> Vec<u8> {
+    let q = query(m) ?? { return [] }
+    if reply.len() < HEADER { return [] }
+    let out = begin(m, q, reply[3].to_u16() & 15)
+    let (target, at) = read_name(reply, HEADER) ?? { return [] }
+    write_record(mut out, .None, .Cname { target })
+    let answers: u64 = 1
+    at += 4
+    for _ in 0..std.bytes.load_u16_be(reply, 6) {
+        let (owner, after) = read_name(reply, at) ?? { break }
+        if after + 10 > reply.len() { break }
+        let kind = std.bytes.load_u16_be(reply, after)
+        let size = std.bytes.load_u16_be(reply, after + 8).to_u64()
+        let data = after + 10
+        at = data + size
+        if at > reply.len() { break }
+        let ttl = std.bytes.load_u32_be(reply, after + 4)
+        if kind == CNAME {
+            let (next, _) = read_name(reply, data) ?? { break }
+            let start = head(mut out, .Some(owner), CNAME, ttl)
+            write_name(mut out, next)
+            finish(mut out, start)
+        } else if kind == q.kind {
+            let start = head(mut out, .Some(owner), kind, ttl)
+            out.push_bytes(reply[data..at])
+            finish(mut out, start)
+        } else { continue }
+        answers += 1
+    }
+    close(move out, q, answers, 0)
+}
+
+/// `message`, or, if that is longer than the client takes by UDP, a note to ask
+/// again by TCP.
+pub fn datagram(m: [u8], message: Vec<u8>) -> Vec<u8> {
+    let q = query(m) ?? { return message.clone() }
+    if message.len() <= q.limit { return message.clone() }
+    let out = begin(m, q, 0)
+    out.put_u16_be(2, std.bytes.load_u16_be(message.view_of(), 2) | 0x0200)
+    close(move out, q, 0, 0)
+}
