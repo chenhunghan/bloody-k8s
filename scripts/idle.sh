@@ -8,6 +8,6 @@ pid=$(pgrep -f "bend-vmm .*$dir/ctl.sock")
 cpu() { ps -o time= -p "$pid" | awk -F: '{ print $1 * 60 + $2 }'; }
 seconds=${2:-60}
 a=$(cpu); sleep "$seconds"; b=$(cpu)
-echo "memory: $(footprint -p "$pid" | awk '/Footprint:/ { print $(NF-4), $(NF-3); exit }')"
+echo "memory: $(footprint -p "$pid" | sed -n 's/.*phys_footprint: *//p' | head -1)"
 echo "cpu: $(echo "scale=4; ($b - $a) * 100 / $seconds" | bc)% of a core over $seconds s"
 echo "disk: $(du -sm "$dir" | cut -f1) MiB"
