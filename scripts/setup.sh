@@ -5,10 +5,9 @@ set -eu
 cd "$(dirname "$0")/.."
 mkdir -p out
 
-# This commit maps the node's programs into the VM from a file (--pmem). It is
-# on the branch pmem of a local checkout, not on GitHub yet.
-VMM_COMMIT=13a8479
-VMM_SOURCE=${BEND_VMM:-$HOME/bend-vmm}
+# This commit maps the node's programs into the VM from a file (--pmem).
+VMM_COMMIT=725a88a
+VMM_SOURCE=${BEND_VMM:-https://github.com/chenhunghan/bend-vmm}
 if [ "$(cat out/bend-vmm.commit 2>/dev/null)" != "$VMM_COMMIT" ]; then
   rm -rf out/bend-vmm-src
   git clone -q --no-checkout "$VMM_SOURCE" out/bend-vmm-src

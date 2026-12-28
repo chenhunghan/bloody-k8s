@@ -50,9 +50,9 @@ It needs macOS 15 or later on Apple Silicon, and:
 
 - Blood 0.0.25 (in `~/.blood/bin`)
 - `brew install llvm lld squashfs erofs-utils`
-- [Bend](https://bend-lang.com) 2.0.40 and a checkout of
-  [bend-vmm](https://github.com/chenhunghan/bend-vmm) in `~/bend-vmm` (or
-  `$BEND_VMM`) that has commit `13a8479`, on its branch `pmem`
+- [Bend](https://bend-lang.com) 2.0.40, which builds
+  [bend-vmm](https://github.com/chenhunghan/bend-vmm) from GitHub (or from the
+  checkout `$BEND_VMM`)
 - a checkout of [bend-vk8s](https://github.com/chenhunghan/bend-vk8s) in
   `~/bend-vk8s` (or `$BEND_VK8S`)
 
