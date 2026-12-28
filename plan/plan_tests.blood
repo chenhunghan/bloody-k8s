@@ -35,8 +35,11 @@ test "a program is appended as a newc archive" {
 
 test "the boot starts each daemon after what it needs" {
     let order: Vec<str> = []
-    for step in boot(example()) { if step is .Start { daemon } { order.push(daemon.name.clone()) } }
-    assert order == ["containerd", "kine", "kube-apiserver", "kube-controller-manager", "kubelet", "kube-proxy", "kube-router"]
+    for step in boot(example()) {
+        if step is .Start { daemon } { order.push(daemon.name.clone()) }
+        if step is .Write { path, .. } { if path.starts_with("/run/one/") { order.push(path[9..].clone()) } }
+    }
+    assert order == ["containerd", "kine", "kube-apiserver", "kubernetes", "kube-controller-manager", "kubelet", "kube-proxy", "kube-router"]
 }
 
 test "pod traffic is let through only once policies are synced" {
@@ -45,7 +48,7 @@ test "pod traffic is let through only once policies are synced" {
     let closed = false
     for step in boot(example()) {
         if step is .Run { args } { if args[args.len() - 1].contains("firewall-closed") { closed = true } }
-        if step is .Start { daemon } { if daemon.name == "kubelet" { assert closed } }
+        if step is .Write { path, .. } { if path == "/run/one/kubelet" { assert closed } }
     }
 }
 

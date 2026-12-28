@@ -47,6 +47,13 @@ fn kubectl(args: Vec<str>) -> Vec<str> {
 
 fn start(name: str, memory: str, move args: Vec<str>) -> Step { .Start { daemon: Daemon { name: name.clone(), memory: memory.clone(), args } } }
 
+/// The directory from which `kube-one` takes its components' flags.
+const ONE: str = "/run/one"
+
+/// Kubernetes is one process, kube/one.go, that runs a component as soon as its
+/// flags are there. When it is started again, all of them are.
+fn component(name: str, flags: Vec<str>) -> Step { write("$ONE/$name", std.text.join(flags, "\n")) }
+
 fn system() -> Vec<Step> {
     [
         // More slack lets the kernel batch the timers of every program here.
@@ -132,7 +139,7 @@ fn node_files() -> Vec<Step> {
             rm -rf $DATA/kubelet/* $DATA/kine.sock
             rm -rf /var/log
             ln -s $DATA/log /var/log
-            ln -s $BIN/kubelet /run/kube-proxy
+            ln -s $BIN/kubelet /run/kube-one
             /usr/sbin/iptables-restore -w --noflush /run/firewall-closed
             """)
     ]
@@ -158,7 +165,8 @@ pub fn boot(c: Cluster) -> Vec<Step> {
     let api: Vec<Step> = [
         start("kine", "128MiB", kine_args())
         .WaitFile { path: "$DATA/kine.sock", seconds: 60 }
-        start("kube-apiserver", "640MiB", apiserver_args())
+        component("kube-apiserver", apiserver_flags())
+        start("kubernetes", "1GiB", ["/run/kube-one", ONE])
         .WaitFile { path: CONTAINERD_SOCK, seconds: 60 }
         shell("""
             ctr="$BIN/ctr --address $CONTAINERD_SOCK -n k8s.io images"
@@ -166,12 +174,12 @@ pub fn boot(c: Cluster) -> Vec<Step> {
             $$ctr import --local --discard-unpacked-layers $BIN/pause-image.tar
             """)
         .WaitRun { args: kubectl(["get", "--raw=/readyz"]), seconds: 180 }
-        start("kube-controller-manager", "384MiB", controllers_args())
-        start("kubelet", "192MiB", kubelet_args(c))
-        start("kube-proxy", "64MiB", proxy_args(c))
+        component("kube-controller-manager", controllers_flags())
+        component("kubelet", kubelet_flags(c))
+        component("kube-proxy", proxy_flags(c))
         .WaitRun { args: kubectl(["apply", "--server-side", "--force-conflicts", "--field-manager=blood-k8s", "-f", "/etc/kubernetes/manifests.yaml"]), seconds: 60 }
         .WaitRun { args: kubectl(["wait", "--for=create", "--for=jsonpath={.spec.podCIDR}", "--timeout=30s", "node/${c.name}"]), seconds: 120 }
-        start("kube-router", "64MiB", policy_args(c))
+        component("kube-router", policy_flags(c))
         .OpenFirewall { seconds: 120 }
         .WaitRun { args: kubectl(["wait", "--for=condition=Ready", "--timeout=60s", "node/${c.name}"]), seconds: 120 }
         // After a restart the API still tells of the pods as they were, so ask

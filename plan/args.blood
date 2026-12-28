@@ -10,9 +10,8 @@ pub fn kine_args() -> Vec<str> {
     ]
 }
 
-pub fn apiserver_args() -> Vec<str> {
+pub fn apiserver_flags() -> Vec<str> {
     [
-        "$BIN/kube-apiserver"
         "--service-cluster-ip-range=$SERVICE_CIDR"
         "--bind-address=0.0.0.0"
         "--secure-port=6443"
@@ -80,11 +79,9 @@ fn scheduler_flags() -> Vec<str> {
     ]
 }
 
-/// The controller manager and the scheduler in one process. The asset disks'
-/// Kubernetes binary takes both flag lists this way.
-pub fn controllers_args() -> Vec<str> {
-    let args: Vec<str> = ["$BIN/kube-controller-manager", "--vk8s-paired-v1"]
-    args.append_move(controller_manager_flags())
+/// The controller manager's flags and the scheduler's: they start together.
+pub fn controllers_flags() -> Vec<str> {
+    let args = controller_manager_flags()
     args.push("--")
     args.append_move(scheduler_flags())
     args
@@ -92,9 +89,8 @@ pub fn controllers_args() -> Vec<str> {
 
 pub fn containerd_args() -> Vec<str> { ["$BIN/containerd", "--config", "/etc/containerd/config.toml"] }
 
-pub fn kubelet_args(c: Cluster) -> Vec<str> {
+pub fn kubelet_flags(c: Cluster) -> Vec<str> {
     [
-        "$BIN/kubelet"
         "--config=/etc/kubernetes/kubelet.yaml"
         "--kubeconfig=$PKI/kubelet.conf"
         "--root-dir=$DATA/kubelet"
@@ -104,10 +100,8 @@ pub fn kubelet_args(c: Cluster) -> Vec<str> {
     ]
 }
 
-/// The binary picks its program by name, so kube-proxy runs through a link.
-pub fn proxy_args(c: Cluster) -> Vec<str> {
+pub fn proxy_flags(c: Cluster) -> Vec<str> {
     [
-        "/run/kube-proxy"
         "--kubeconfig=$PKI/kube-proxy.conf"
         "--cluster-cidr=$POD_CIDR"
         "--hostname-override=${c.name}"
@@ -117,9 +111,8 @@ pub fn proxy_args(c: Cluster) -> Vec<str> {
 }
 
 /// kube-router enforces network policies and does nothing else.
-pub fn policy_args(c: Cluster) -> Vec<str> {
+pub fn policy_flags(c: Cluster) -> Vec<str> {
     [
-        "$BIN/kube-router"
         "--run-firewall=true"
         "--run-router=false"
         "--run-service-proxy=false"

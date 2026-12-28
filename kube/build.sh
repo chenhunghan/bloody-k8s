@@ -1,0 +1,39 @@
+#!/bin/bash
+# Builds kube-one from source: Linux, in the pod that scripts/kube.sh starts.
+# usage: build.sh DIR, which has multicall.c, repo.tar, one.go and patch.py
+set -euo pipefail
+cd "$1"
+KUBERNETES=1b2171b110bb2a2542e1322035c6583ec86eb976
+export GOTOOLCHAIN=go1.26.10 PATH=$PWD/zig:$PATH
+
+if [ ! -x multicall ]; then
+  apt-get update -qq
+  apt-get install -y -qq clang xz-utils >/dev/null 2>&1
+  curl -fsSL --retry 3 -o zig.txz https://ziglang.org/download/0.17.1/zig-aarch64-linux-0.17.1.tar.xz
+  echo "a1546d5646eb184437918d6635ca6b762a0e889eac09cef720ee7a1ed3fe7795  zig.txz" | sha256sum -c --quiet
+  mkdir -p zig repo
+  tar -xJf zig.txz -C zig --strip-components=1
+  tar -xf repo.tar -C repo
+  curl -fsSL --retry 3 -o k8s.tgz "https://codeload.github.com/kubernetes/kubernetes/tar.gz/$KUBERNETES"
+  clang -O1 -w -o multicall multicall.c -lpthread -lm -ldl
+fi
+tree=$PWD/work/kubernetes-$KUBERNETES
+if [ ! -e ready ]; then
+  # bend-vk8s's changes to Kubernetes, and its way to link kube-router and
+  # CoreDNS into the same program. It checks each source it changes.
+  rm -rf work dns
+  mkdir dns
+  (cd repo && ../multicall shared-source ../k8s.tgz ../work && ../multicall dns-source "$tree" ../dns)
+  touch ready
+fi
+cp one.go "$tree/cmd/vk8s-multicall/one.go"
+python3 patch.py "$tree" dns/dns/entry/main.go
+
+export GOENV=off GOFLAGS= GOPROXY=off GOOS=linux GOARCH=arm64 GOCACHE=$PWD/objects CGO_ENABLED=1
+export CC="zig cc -target aarch64-linux-musl -dynamic" CGO_CFLAGS="-O2 -g0" CGO_LDFLAGS="-O2 -g0 -shared"
+out=$PWD
+cd "$tree"
+go build -mod=vendor -buildvcs=false -trimpath -tags=selinux,notest,grpcnotrace,datadog.no_waf \
+  "-ldflags=$(cat "$out/work/ldflags") -I /lib/ld-musl-aarch64.so.1" -overlay="$out/dns/dns/overlay.json" \
+  -gcflags=all=-l -gcflags=std= -o "$out/kube-one" ./cmd/vk8s-multicall
+sha256sum "$out/kube-one"

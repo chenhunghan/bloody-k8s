@@ -91,7 +91,10 @@ fn Node.tend(mut n: Node) needs { Host } {
             if n.services[i].pid != pid { continue }
             n.services[i].pid = 0
             n.services[i].due = std.sys.Clock.now() + RESTART_DELAY
-            if !n.stopping { say("${n.services[i].daemon.name} exited (status $status), starting it again in 5 s") }
+            if !n.stopping {
+                let name = n.services[i].daemon.name
+                say("$name exited (status $status), starting it again in 5 s: ${output([plan.BUSYBOX, "tail", "-n", "1", "/var/log/$name.log"]).trim()}")
+            }
         }
     }
     if n.stopping { return }
