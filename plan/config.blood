@@ -277,11 +277,7 @@ pub fn manifests() -> str {
               timeoutSeconds: 5
             readinessProbe:
               httpGet: {path: /ready, port: 8181}
-              periodSeconds: 10
-            startupProbe:
-              httpGet: {path: /ready, port: 8181}
-              periodSeconds: 1
-              failureThreshold: 120
+              periodSeconds: 5
             volumeMounts:
             - {name: config, mountPath: /etc/coredns, readOnly: true}
             - {name: program, mountPath: /coredns, readOnly: true}
@@ -303,6 +299,8 @@ pub fn manifests() -> str {
       labels: {k8s-app: kube-dns, kubernetes.io/cluster-service: "true", kubernetes.io/name: CoreDNS}
     spec:
       clusterIP: $DNS_IP
+      # There is one replica: holding it back until it is ready helps nobody.
+      publishNotReadyAddresses: true
       selector: {k8s-app: kube-dns}
       ports:
       - {name: dns, port: 53, targetPort: 1053, protocol: UDP}

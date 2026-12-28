@@ -174,7 +174,9 @@ pub fn boot(c: Cluster) -> Vec<Step> {
         start("kube-router", "64MiB", policy_args(c))
         .OpenFirewall { seconds: 120 }
         .WaitRun { args: kubectl(["wait", "--for=condition=Ready", "--timeout=60s", "node/${c.name}"]), seconds: 120 }
-        .WaitRun { args: kubectl(["-n", "kube-system", "rollout", "status", "deployment/coredns", "--timeout=60s"]), seconds: 180 }
+        // After a restart the API still tells of the pods as they were, so ask
+        // the DNS service itself: it takes the runtime, a pod and the proxy.
+        .WaitRun { args: [BUSYBOX, "timeout", "1", "nslookup", "kubernetes.default.svc.cluster.local", DNS_IP], seconds: 180 }
         .Publish { kubeconfig: "$PKI/host.conf" }
     ]
     steps.append_move(move api)

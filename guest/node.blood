@@ -24,10 +24,14 @@ pub enum Halt { PowerButton, Failed { why: str } }
 
 const SECOND: u64 = 1_000_000_000
 const RESTART_DELAY: u64 = 5 * SECOND
-/// One service's time to stop.
-const GRACE: u64 = 5 * SECOND
+/// One service's time to stop. The API server alone needs more, only to wait
+/// for clients that are gone by then; the datastore stops after it, cleanly.
+const GRACE: u64 = 2 * SECOND
 
-fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("blood-k8s: $text") }
+fn say(text: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let ms = std.sys.Clock.now() / 1_000_000
+    std.sys.Stdio.eprintln("blood-k8s: ${ms / 1000}.${ms % 1000 / 100} $text")
+}
 
 fn environment(memory: str) -> Vec<str> {
     let env: Vec<str> = ["PATH=${plan.BIN}:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/tmp"]
@@ -54,7 +58,7 @@ fn run(args: Vec<str>) -> Option<str> needs { std.sys.Process } {
     }
 }
 
-fn launch(d: plan.Daemon) -> i32 needs { std.sys.Process, std.sys.Stdio } {
+fn launch(d: plan.Daemon) -> i32 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let command = std.sys.argv_command(d.args)
     command.env = .Some(environment(d.memory))
     let log = "/var/log/${d.name}.log"
@@ -173,7 +177,7 @@ fn mount(fs: str, source: str, target: str, options: str) needs { Host } fails {
 }
 
 /// Leaves `text` where the host looks for it.
-fn publish(text: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+fn publish(text: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let done = try {
         let disk = std.sys.Fs.open(plan.MAILBOX_DISK, .ReadWrite)?
         defer std.sys.Fs.close_quiet(move disk)
@@ -247,7 +251,7 @@ pub fn Node.boot(mut n: Node) -> bool needs { Host } {
             }
         }
     }
-    say("ready after ${std.sys.Clock.now() / 1_000_000} ms")
+    say("ready")
     false
 }
 
@@ -309,7 +313,8 @@ pub fn Node.shut_down(mut n: Node) needs { Host } {
     }
     let _ = Linux.kill(-1, SIGTERM)
     let status: i32 = 0
-    for _ in 0..100 {
+    let deadline = std.sys.Clock.now() + SECOND
+    while std.sys.Clock.now() < deadline {
         // -1: no children are left.
         if Linux.waitpid(-1, mut status, NO_HANG) < 0 { break }
         std.sys.Clock.sleep(std.time.millis(20))

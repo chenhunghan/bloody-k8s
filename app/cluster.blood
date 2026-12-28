@@ -147,7 +147,8 @@ pub fn start(name: str) needs { Host } fails { Problem, std.sys.IoError } {
     }
     let text = config?
     std.sys.Fs.write_atomic("$dir/kubeconfig.yaml", std.bytes.of_str(text))?
-    say("$name is ready after ${(std.sys.Clock.now() - began) / (SECOND / 10)} tenths of a second")
+    let took = (std.sys.Clock.now() - began) / (SECOND / 10)
+    say("$name is ready after ${took / 10}.${took % 10} s")
 }
 
 /// Waits until the guest has left its kubeconfig on the mailbox disk.
