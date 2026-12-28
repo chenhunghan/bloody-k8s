@@ -109,6 +109,18 @@ A cluster is a directory, `~/.blood-k8s/clusters/NAME`. `blood-k8s logs`
 prints the VM's console. A daemon's log is at
 `kubectl get --raw /api/v1/nodes/NAME/proxy/logs/kubernetes.log`.
 
+## Conformance
+
+On 28 December 2026 blood-k8s passed 465 of the 467 conformance tests of Kubernetes
+v1.36.6, on a cluster with 8 CPUs and 10 GiB. The other two need a second node:
+
+- `Conformance Tests should have at least two untainted nodes`
+- `Daemon set [Serial] should rollback without unnecessary restarts`
+
+This is not a certification. `scripts/conformance.sh NAME parallel`, then `serial`,
+runs them again in about half an hour. It needs
+[sonobuoy](https://github.com/vmware-tanzu/sonobuoy).
+
 ## Know before you use it
 
 - When one part of Kubernetes crashes, all of it restarts. The pods keep running; the API is away for about four seconds.
