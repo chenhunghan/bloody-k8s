@@ -14,7 +14,7 @@ blood-k8s delete
 `blood-k8s help` lists the options. `--publish 8080:30080` makes a NodePort
 reachable at 127.0.0.1:8080.
 
-You get Kubernetes v1.36.6 with containerd, CoreDNS, Services and
+You get Kubernetes v1.36.6 with containerd, DNS, Services and
 NetworkPolicies. There is one node, no load balancer, no storage class and
 no metrics server.
 
@@ -27,52 +27,61 @@ Memory is what macOS charges to the cluster's processes at the end
 
 | | blood-k8s | bend-vk8s v1.36.6-b10d09b0 |
 |---|---:|---:|
-| Memory, empty | **477 MB** | 541 MB |
-| CPU, empty | **1.0%** | 1.8% |
-| Memory with nginx | **520 MB** | 611 MB |
-| CPU with nginx | **1.4%** | 2.0% |
+| Memory, empty | **278 MB** | 545 MB |
+| CPU, empty | **1.5%** | 2.8% |
+| Memory with nginx | **427 MB** | 609 MB |
+| CPU with nginx | **1.6%** | 2.6% |
 | Disk of an empty cluster | 10 MiB | **5 MiB** |
 
-This is one run. `scripts/idle.sh NAME 600` measures a cluster of yours. An image
-takes more disk here than in bend-vk8s, whose clusters share one image store.
+This is one run. `scripts/idle.sh NAME 600` measures a cluster of yours.
+
+- The programs' code isn't in the memory above. macOS holds the pages in use in its
+  file cache (up to 200 MB, once for all clusters) and can drop them at any time.
+- About 120 MB of the memory with nginx is left from pulling its image: after a
+  `stop` and `start` the same cluster takes 304 MB.
+- An image takes more disk here than in bend-vk8s, whose clusters share one
+  image store.
 
 ## Build
 
 It needs macOS 15 or later on Apple Silicon, and:
 
 - Blood 0.0.25 (in `~/.blood/bin`)
-- `brew install llvm lld`, to link the guest's program for Linux
+- `brew install llvm lld squashfs erofs-utils`
 - [Bend](https://bend-lang.com) 2.0.40 and a checkout of
   [bend-vmm](https://github.com/chenhunghan/bend-vmm) in `~/bend-vmm` (or
-  `$BEND_VMM`) that has commit `fa4a6eb`
+  `$BEND_VMM`) that has commit `13a8479`, on its branch `pmem`
 - a checkout of [bend-vk8s](https://github.com/chenhunghan/bend-vk8s) in
-  `~/bend-vk8s` (or `$BEND_VK8S`), and `brew install squashfs`, to build
-  Kubernetes
+  `~/bend-vk8s` (or `$BEND_VK8S`)
 
 ```sh
-scripts/kube.sh               # once: Kubernetes as one process, out/node.img
+scripts/kernel.sh             # once: the guest's Linux, out/kernel
+scripts/kube.sh               # once: Kubernetes as one process, out/programs.img
 scripts/build.sh              # makes out/blood-k8s and the two programs beside it
 scripts/test.sh               # every check, then a real cluster; about a minute
 ```
 
-`out/blood-k8s` finds `bend-vmm`, `blood-k8s-init` and `node.img` in its own
-directory: keep the four together, and link to it from your `PATH`.
+`out/blood-k8s` finds `bend-vmm`, `blood-k8s-init`, `kernel` and `programs.img`
+in its own directory: keep the five together, and link to it from your `PATH`.
 
-`scripts/kube.sh` builds Kubernetes inside a blood-k8s cluster, `kube-build`, in
-about four minutes, and in seconds after a change to `kube/`. The cluster itself
-runs the kernel and disks of the release, so the first build needs an
-`out/node.img` to boot with: copy the release's from `~/.blood-k8s/assets`.
+`scripts/kernel.sh` and `scripts/kube.sh` build in a pod, which keeps macOS from
+seeing 100,000 source files. Each takes about four minutes the first time and
+seconds after a small change. The pod is in a blood-k8s cluster, `kube-build`. For the
+very first build there is none yet: point `BUILD_KUBECONFIG` at any cluster with
+an arm64 node.
 
-The first `create` downloads the guest's kernel and disks (about 75 MB) from a
-[bend-vk8s](https://github.com/chenhunghan/bend-vk8s) release and checks each
-against a SHA-256 in `app/assets.blood`.
+The first `create` downloads the guest's base disk and an empty data disk (about
+7 MB) from a [bend-vk8s](https://github.com/chenhunghan/bend-vk8s) release and
+checks each against a SHA-256 in `app/assets.blood`.
 
 ## How it works
 
 | Part | What it does |
 |---|---|
 | `plan/` | Every decision, without side effects: the boot as a list of steps, each daemon's flags, the manifests, when to give memory back |
-| `guest/` | PID 1 in the VM: carries out the plan, restarts daemons, shuts down in order |
+| `guest/` | PID 1 in the VM: carries out the plan, restarts daemons, shuts down in order. The same program is the cluster's DNS server |
+| `dns/` | What the DNS server answers, without side effects |
+| `kernel/` | How the guest's Linux differs from bend-vk8s's |
 | `kube/` | The program that runs Kubernetes' seven daemons in one process |
 | `app/` | The `blood-k8s` command: downloads, the VM's life, your kubeconfig |
 
@@ -81,9 +90,14 @@ Hypervisor.framework and gives it a network without root.
 
 What keeps it small:
 
+- The VM runs containerd and Kubernetes in place from a file on your Mac, mapped into its
+  memory. Their code, 200 MB, takes no memory of the VM: macOS keeps the pages in
+  use in its file cache, once for all clusters, and drops them when it needs the room.
 - kine, the API server, controllers, scheduler, kubelet, kube-proxy and the network
-  policy controller are one process with one Go heap. CoreDNS is the only pod, and it
-  runs a binary the node already has, so a new cluster pulls no image.
+  policy controller are one process with one Go heap.
+- The DNS server is the only pod. It takes about 1 MB, as it is PID 1's own program and
+  reads the names from a file that the Kubernetes process writes. A new cluster pulls no
+  image.
 - SQLite (through kine) in place of etcd.
 - One node needs no overlay network, leader election or bootstrap tokens.
 - Memory the guest frees goes back to macOS. While the node is idle, PID 1
@@ -95,7 +109,8 @@ prints the VM's console. A daemon's log is at
 
 ## Know before you use it
 
-- When one part of Kubernetes crashes, all of it restarts. The pods keep running; the API is away for some ten seconds.
+- When one part of Kubernetes crashes, all of it restarts. The pods keep running; the API is away for about four seconds.
+- The DNS server has no Corefile: there is no setting for other zones or resolvers.
 - Pods can reach services on your Mac's loopback, at 10.0.2.2. Don't run code
   you don't trust.
 - The certificates last a year and are renewed by a `start` more than half a
