@@ -5,7 +5,8 @@ set -euo pipefail
 cd "$1"
 KUBERNETES=1b2171b110bb2a2542e1322035c6583ec86eb976
 KINE=c56253a9ac18635d00239f7d760dbcdce6bdc9bb
-export GOTOOLCHAIN=go1.26.10 PATH=$PWD/zig:$PATH
+# The toolchain and the modules outlive the pod too.
+export GOTOOLCHAIN=go1.26.10 GOMODCACHE=$PWD/modules PATH=$PWD/zig:$PATH
 
 if [ ! -x multicall ]; then
   apt-get update -qq
