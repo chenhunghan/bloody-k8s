@@ -37,6 +37,8 @@ This is one run. `scripts/idle.sh NAME 600` measures a cluster of yours.
 
 - The programs' code isn't in the memory above. macOS holds the pages in use in its
   file cache (up to 200 MB, once for all clusters) and can drop them at any time.
+  With the ones in RAM counted, the empty cluster's VMM is about 430 MB (its resident
+  size, a different measure from the table's).
 - About 120 MB of the memory with nginx is left from pulling its image: after a
   `stop` and `start` the same cluster takes 304 MB.
 - An image takes more disk here than in bend-vk8s, whose clusters share one
