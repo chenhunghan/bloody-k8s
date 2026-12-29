@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Measures one cluster of 2 CPUs and 2 GiB, the same way for each kind:
-#   scripts/compare.sh bks          this
+#   scripts/compare.sh bks          this; KUBERNETES=v1.36.6 for another version
 #   scripts/compare.sh k3s          K3s in Lima, tuned to be light (scripts/k3s.yaml)
 #   scripts/compare.sh k3s-default  K3s in Lima, Lima's own template and VM size
 # Prints the seconds until the cluster's DNS runs, then memory and CPU after
@@ -15,13 +15,13 @@ cd "$(dirname "$0")/.."
 kind=${1:?bks, k3s or k3s-default}
 nginx=docker.io/library/nginx@sha256:6784fb0834aa7dbbe12e3d7471e69c290df3e6ba810dc38b34ae33d3c1c05f7d
 K3S=v1.37.2+k3s1
-name=compare
+name=compare${KUBERNETES:+-$(tr . - <<< "$KUBERNETES")}
 now() { perl -MTime::HiRes=time -e 'print time'; }
 case $kind in
   bks)
     dns=dns own="clusters/$name/ctl.sock" state=${BKS_HOME:-$HOME/.bloody-k8s}/clusters/$name
     config=$state/kubeconfig.yaml
-    create() { out/bks create $name; }
+    create() { out/bks create $name ${KUBERNETES:+--kubernetes $KUBERNETES}; }
     delete() { out/bks delete $name; } ;;
   k3s | k3s-default)
     dns=coredns own='limactl|com\.apple\.Virtualization\.VirtualMachine' state=$HOME/.lima/$name

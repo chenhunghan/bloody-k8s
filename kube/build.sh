@@ -87,7 +87,8 @@ for package in k8s.io/client-go/pkg/version k8s.io/component-base/version; do
   done
 done
 flags+=" -X github.com/cloudnativelabs/kube-router/v2/pkg/version.Version=v2.12.0 -X github.com/cloudnativelabs/kube-router/v2/pkg/version.BuildDate=2026-11-02T01:03:46Z"
+# Without debug information, which the linker would drop, the objects fit the disk.
 go build -mod=vendor -buildvcs=false -trimpath -tags=selinux,notest,grpcnotrace,datadog.no_waf \
   "-ldflags=$flags -I /lib/ld-musl-aarch64.so.1 -extld=$out/link -extldflags=-s" \
-  -gcflags=all=-l -gcflags=std= -o "$out/kube-one" ./cmd/bloody-k8s
+  "-gcflags=all=-l -dwarf=false" -gcflags=std=-dwarf=false -o "$out/kube-one" ./cmd/bloody-k8s
 sha256sum "$out/kube-one"
