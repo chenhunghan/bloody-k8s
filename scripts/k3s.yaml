@@ -1,0 +1,28 @@
+# K3s in Lima, as light as it gets, for scripts/compare.sh: an Alpine guest, and
+# none of what bloody-k8s doesn't have either (Traefik, ServiceLB,
+# metrics-server). It is installed from a copy on the Mac, so that `create`
+# isn't timed with a download.
+minimumLimaVersion: 2.0.0
+base: template:_images/alpine-3.24
+vmType: vz
+mounts:
+- {location: "{{.Param.k3s}}", mountPoint: /mnt/k3s, writable: false}
+containerd: {system: false, user: false}
+provision:
+- mode: system
+  script: |
+    #!/bin/sh
+    set -eu
+    [ -d /var/lib/rancher/k3s ] && exit 0
+    rc-update add cgroups default
+    rc-service cgroups start
+    install -m 755 /mnt/k3s/k3s-arm64 /usr/local/bin/k3s
+    INSTALL_K3S_SKIP_DOWNLOAD=true INSTALL_K3S_EXEC="server --write-kubeconfig-mode 644 --disable traefik --disable servicelb --disable metrics-server" sh /mnt/k3s/install.sh
+probes:
+- script: |
+    #!/bin/sh
+    timeout 60s sh -c "until test -f /etc/rancher/k3s/k3s.yaml; do sleep 1; done"
+copyToHost:
+- {guest: /etc/rancher/k3s/k3s.yaml, host: "{{.Dir}}/copied-from-guest/kubeconfig.yaml", skipIfMissing: true, deleteOnStop: true}
+param:
+  k3s: /set-by-compare.sh
