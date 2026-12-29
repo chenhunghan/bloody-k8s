@@ -36,8 +36,8 @@ Measured on 29 December 2026 on an M5 Pro with 48 GB, one cluster at a time, by
   metrics-server) had 2 CPUs and 2 GiB. The other K3s (v1.37.4, Ubuntu) has what Lima gives
   it, 4 CPUs and 4 GiB, and runs those three too.
 - Memory is what macOS charges to all processes of the cluster (`phys_footprint`): the
-  cost to your Mac, not what Kubernetes counts inside. K3s itself needs far less than its
-  VM; most of the difference is what a VM takes and doesn't give back.
+  cost to your Mac, not what Kubernetes counts inside. K3s itself needs less than
+  its VM; much of the difference is probably memory that the VM doesn't give back.
 - The memory of bloody-k8s leaves out its programs' code, which is in macOS's file cache
   and can be dropped at any time. With what of it is in RAM, the cluster with nginx is at
   about 410 MiB.
