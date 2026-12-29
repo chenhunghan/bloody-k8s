@@ -6,13 +6,15 @@ const HELP: str = """
 
       bks create [NAME] [--cpus 2] [--memory 2048] [--port PORT]
                  [--nodes 1] [--publish HOST:NODEPORT]...
+                 [--kubernetes VERSION]
       bks start | stop | delete [NAME]
       bks list
       bks kubeconfig [NAME]   print the path of its kubeconfig
       bks logs [NAME]         print the VM's console
 
     NAME is dev by default. --memory is in MiB. Each node is a VM with
-    that many CPUs and that much memory.
+    that many CPUs and that much memory. VERSION is v1.38.0 or v1.36.6,
+    by default the newest. A cluster keeps the version it was made with.
 
     """
 
@@ -30,7 +32,7 @@ fn check_publish(text: str) fails { Problem } {
 
 /// Reads the arguments after the command. A port of 0 means any.
 pub fn parse(args: Vec<str>) -> Settings fails { Problem } {
-    let s = Settings { name: "", port: 0 }
+    let s = Settings { name: "", port: 0, kubernetes: plan.VERSIONS[0].clone() }
     let at: u64 = 0
     while at < args.len() {
         let word = args[at]
@@ -48,6 +50,7 @@ pub fn parse(args: Vec<str>) -> Settings fails { Problem } {
             "--memory" => s.memory = number(value, "--memory", 1024, 65536)?
             "--nodes" => s.nodes = number(value, "--nodes", 1, plan.MAX_NODES)?
             "--port" => s.port = number(value, "--port", 1024, 65535)?
+            "--kubernetes" => s.kubernetes = plan.find_version(value) ?? fail Problem { why: "--kubernetes takes one of ${std.text.join([v.clone() for v in plan.VERSIONS], ", ")}" }
             "--publish" => {
                 check_publish(value)?
                 s.publish.push(value.clone())
@@ -76,7 +79,7 @@ fn command(args: Vec<str>) needs { Host } fails { Problem, std.sys.IoError } {
     let rest: Vec<str> = [a.clone() for a in args.view_of()[std.num.min(1, args.len())..]]
     if what == "help" || what == "--help" || what == "-h" { return print(HELP)? }
     let s = parse(rest)?
-    if what != "create" && s != (Settings { name: s.name.clone(), port: 0 }) { fail Problem { why: "only create takes options" } }
+    if what != "create" && s != parse([s.name.clone()])? { fail Problem { why: "only create takes options" } }
     match what {
         "create" => {
             if s.port == 0 { s.port = pick_port()? }
@@ -93,7 +96,7 @@ fn command(args: Vec<str>) needs { Host } fails { Problem, std.sys.IoError } {
         "list" => {
             for name in names()? {
                 let c = load(name)?
-                print("$name\t${if is_running(c)? { "running" } else { "stopped" }}\thttps://127.0.0.1:${c.port}\t${c.cpus} CPUs\t${c.memory} MiB\t${c.nodes} node${if c.nodes == 1 { "" } else { "s" }}\n")?
+                print("$name\t${if is_running(c)? { "running" } else { "stopped" }}\thttps://127.0.0.1:${c.port}\t${c.cpus} CPUs\t${c.memory} MiB\t${c.nodes} node${if c.nodes == 1 { "" } else { "s" }}\t${c.kubernetes}\n")?
             }
         }
         "kubeconfig" => {
@@ -128,9 +131,9 @@ pub fn main() -> u8 {
 }
 
 test "the command line fills in the settings" {
-    assert parse([])? == Settings { name: "dev", port: 0 }
-    let s = parse(["web", "--cpus", "4", "--memory", "4096", "--port", "20000", "--publish", "8080:30080"])?
-    assert s == Settings { name: "web", port: 20000, cpus: 4, memory: 4096, publish: ["8080:30080"] }
+    assert parse([])? == Settings { name: "dev", port: 0, kubernetes: "v1.38.0" }
+    let s = parse(["web", "--cpus", "4", "--memory", "4096", "--port", "20000", "--publish", "8080:30080", "--kubernetes", "1.36"])?
+    assert s == Settings { name: "web", port: 20000, cpus: 4, memory: 4096, publish: ["8080:30080"], kubernetes: "v1.36.6" }
 }
 
 test "mistakes on the command line are refused" {
@@ -140,4 +143,6 @@ test "mistakes on the command line are refused" {
     assert (try parse(["--memory", "lots"])) is .Err(_)
     assert (try parse(["--publish", "80"])) is .Err(_)
     assert (try parse(["--colour", "red"])) is .Err(_)
+    assert (try parse(["--kubernetes", "1.3"])) is .Err(_)
+    assert (try parse(["--kubernetes", "v1.37"])) is .Err(_)
 }

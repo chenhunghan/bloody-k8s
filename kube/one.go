@@ -27,7 +27,6 @@ import (
 	"github.com/k3s-io/kine/pkg/endpoint"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
-	"k8s.io/apiserver/pkg/server"
 	apiserver "k8s.io/kubernetes/cmd/kube-apiserver/app"
 	proxy "k8s.io/kubernetes/cmd/kube-proxy/app"
 	kubelet "k8s.io/kubernetes/cmd/kubelet/app"
@@ -108,7 +107,7 @@ type component struct {
 }
 
 func one(dir string) error {
-	ctx := server.SetupSignalContext()
+	ctx := signalContext()
 	waiting := []component{
 		{"kine", false, kine},
 		{"kube-apiserver", false, func(a []string) error { return execute(apiserver.NewAPIServerCommand(), a) }},

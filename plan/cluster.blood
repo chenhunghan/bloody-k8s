@@ -1,8 +1,11 @@
 /// What a cluster is, and the addresses and paths every part of it agrees on.
 namespace plan
 
-/// Kubernetes in the pinned guest assets.
-pub const KUBERNETES: str = "v1.36.6"
+/// The versions of Kubernetes a cluster can run, the newest first: those that kube/
+/// has patches for and that passed the conformance tests.
+pub const VERSIONS: [str; 2] = ["v1.38.0", "v1.36.6"]
+/// The version of the clusters from before there was a choice.
+pub const FIRST_VERSION: str = "v1.36.6"
 
 /// A VM's address behind its VMM's user-mode NAT, the same in every VM. It is
 /// also the node's, if there is one.
@@ -37,6 +40,7 @@ pub struct Cluster {
     pub nodes: u64 = 1
     /// Which node this is. Node 0 has the control plane.
     pub node: u64 = 0
+    pub kubernetes: str = FIRST_VERSION
 }
 
 pub fn node_name(c: Cluster, node: u64) -> str { if node == 0 { c.name.clone() } else { "${c.name}-${node + 1}" } }
@@ -48,6 +52,13 @@ pub fn node_ip(c: Cluster, node: u64) -> str { if c.nodes == 1 { NAT_IP } else {
 pub fn pods_of(node: u64) -> str { "10.244.$node.0/24" }
 
 pub struct BadName { why: str }
+
+/// The version that `text` means: v1.38.0, 1.38.0, v1.38 and 1.38 are all one.
+pub fn find_version(text: str) -> str fails { BadName } {
+    let wanted = if text.starts_with("v") { text.clone() } else { "v$text" }
+    for v in VERSIONS { if v == wanted || v.starts_with("$wanted.") { return v.clone() } }
+    fail BadName { why: "there is no Kubernetes $text here, only ${std.text.join([v.clone() for v in VERSIONS], " and ")}" }
+}
 
 /// A name that is safe as a DNS label, a file name and a kernel argument.
 pub fn check_name(name: str) fails { BadName } {
@@ -65,7 +76,7 @@ pub fn command_line(c: Cluster) -> str {
     // of each daemon's heap too. Unbound kernel work runs on a CPU that is
     // awake already. The kernel's tables of files and connections would be sized
     // for a server.
-    let line = "console=ttyAMA0 quiet panic=5 transparent_hugepage=madvise workqueue.power_efficient=1 dhash_entries=32768 ihash_entries=16384 thash_entries=4096 bk.name=${c.name} bk.port=${c.port}"
+    let line = "console=ttyAMA0 quiet panic=5 transparent_hugepage=madvise workqueue.power_efficient=1 dhash_entries=32768 ihash_entries=16384 thash_entries=4096 bk.name=${c.name} bk.port=${c.port} bk.kubernetes=${c.kubernetes}"
     if c.nodes > 1 { line.push(" bk.nodes=${c.nodes} bk.node=${c.node}") }
     line
 }
@@ -76,14 +87,17 @@ pub fn from_command_line(line: str) -> Cluster fails { BadName } {
     let port: u64 = 0
     let nodes: u64 = 1
     let node: u64 = 0
+    let kubernetes = FIRST_VERSION
     for word in line.trim().split(" ") {
         if word.starts_with("bk.name=") { name = word[8..].clone() }
         if word.starts_with("bk.port=") { port = std.text.parse_u64(word[8..]) ?? 0 }
         if word.starts_with("bk.nodes=") { nodes = std.text.parse_u64(word[9..]) ?? 0 }
         if word.starts_with("bk.node=") { node = std.text.parse_u64(word[8..]) ?? 0 }
+        if word.starts_with("bk.kubernetes=") { kubernetes = word[14..].clone() }
     }
     check_name(name)?
+    kubernetes = find_version(kubernetes)?
     if port == 0 || port > 65535 { fail BadName { why: "the kernel command line has no API port" } }
     if node >= nodes || nodes > MAX_NODES { fail BadName { why: "the kernel command line has no such node" } }
-    Cluster { name, port, nodes, node }
+    Cluster { name, port, nodes, node, kubernetes }
 }

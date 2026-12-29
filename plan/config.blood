@@ -17,7 +17,7 @@ pub fn kubeadm_config(c: Cluster) -> str {
     apiVersion: kubeadm.k8s.io/v1beta4
     kind: ClusterConfiguration
     clusterName: ${c.name}
-    kubernetesVersion: $KUBERNETES
+    kubernetesVersion: ${c.kubernetes}
     controlPlaneEndpoint: $ip:6443
     certificatesDir: $PKI
     networking:

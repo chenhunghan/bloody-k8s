@@ -1,0 +1,1128 @@
+--- a/cmd/kube-apiserver/app/server.go
++++ b/cmd/kube-apiserver/app/server.go
+@@ -181,7 +181,11 @@
+ 	if err != nil {
+ 		return err
+ 	}
+-
++	// Static v3 routes and field managers now own the schemas they need.
++	// Keep GetDefinitions for any later builders.
++	if v3 := completed.KubeAPIs.ControlPlane.Generic.OpenAPIV3Config; v3 != nil && v3.GetDefinitions != nil {
++		v3.Definitions = nil
++	}
+ 	return prepared.Run(ctx)
+ }
+ 
+--- a/pkg/kubelet/cm/pod_container_manager_linux.go
++++ b/pkg/kubelet/cm/pod_container_manager_linux.go
+@@ -375,7 +375,10 @@
+ 	// and through each QoS cgroup directory for each subsystem mount
+ 	// If a pod cgroup exists in even a single subsystem mount
+ 	// we will attempt to delete it
++	scanned := make(map[string]struct{})
+ 	for _, val := range m.subsystems.MountPoints {
++		if _, seen := scanned[val]; seen { continue }
++		scanned[val] = struct{}{}
+ 		for _, qosContainerName := range qosContainersList {
+ 			// get the subsystems QoS cgroup absolute name
+ 			qcConversion := m.cgroupManager.Name(qosContainerName)
+--- a/pkg/kubelet/pleg/generic.go
++++ b/pkg/kubelet/pleg/generic.go
+@@ -341,8 +341,7 @@
+ 	// Compare the old and the current pods, and generate events.
+ 	oldPod := g.podRecords.getOld(pid)
+ 	pod := g.podRecords.getCurrent(pid)
+-	// Get all containers in the old and the new pod.
+-	allContainers := getContainersFromPods(oldPod, pod)
++	allContainers := lifecycleCandidates(oldPod, pod)
+ 	var events []*PodLifecycleEvent
+ 	for _, container := range allContainers {
+ 		containerEvents := computeEvents(logger, oldPod, pod, &container.ID)
+@@ -710,3 +709,19 @@
+ 	r.old = r.current
+ 	r.current = nil
+ }
++
++func sameLifecycle(a, b []*kubecontainer.Container) bool {
++	if len(a) != len(b) { return false }
++	for i, c := range a {
++		if c.State != kubecontainer.ContainerStateRunning && c.State != kubecontainer.ContainerStateExited { return false }
++		if c.ID != b[i].ID || c.State != b[i].State { return false }
++	}
++	return true
++}
++
++func lifecycleCandidates(old, current *kubecontainer.Pod) []*kubecontainer.Container {
++	if old != nil && current != nil && sameLifecycle(old.Containers, current.Containers) && sameLifecycle(old.Sandboxes, current.Sandboxes) {
++		return nil
++	}
++	return getContainersFromPods(old, current)
++}
+--- a/pkg/kubelet/volumemanager/cache/actual_state_of_world.go
++++ b/pkg/kubelet/volumemanager/cache/actual_state_of_world.go
+@@ -1294,11 +1294,24 @@
+ 	return mountedVolume
+ }
+ 
++const SnapshotCapacity = 16
++
+ // GetAllMountedVolumes returns all volumes which could be locally mounted for a pod.
+ func (asw *actualStateOfWorld) GetAllMountedVolumes() []MountedVolume {
++	return asw.fillGetAllMountedVolumes(nil)
++}
++
++func GetAllMountedVolumesInto(state ActualStateOfWorld, buf []MountedVolume) []MountedVolume {
++	if c, ok := state.(*actualStateOfWorld); ok { return c.fillGetAllMountedVolumes(buf[:0]) }
++	return state.GetAllMountedVolumes()
++}
++
++func (asw *actualStateOfWorld) fillGetAllMountedVolumes(mountedVolume []MountedVolume) []MountedVolume {
+ 	asw.RLock()
+ 	defer asw.RUnlock()
+-	mountedVolume := make([]MountedVolume, 0 /* len */, len(asw.attachedVolumes) /* cap */)
++	if mountedVolume == nil || cap(mountedVolume) < len(asw.attachedVolumes) {
++		mountedVolume = make([]MountedVolume, 0, len(asw.attachedVolumes))
++	}
+ 	for _, volumeObj := range asw.attachedVolumes {
+ 		for _, podObj := range volumeObj.mountedPods {
+ 			if podObj.volumeMountStateForPod == operationexecutor.VolumeMounted ||
+@@ -1410,9 +1423,10 @@
+ func (asw *actualStateOfWorld) GetUnmountedVolumes() []AttachedVolume {
+ 	asw.RLock()
+ 	defer asw.RUnlock()
+-	unmountedVolumes := make([]AttachedVolume, 0 /* len */, len(asw.attachedVolumes) /* cap */)
++	unmountedVolumes := []AttachedVolume{}
+ 	for _, volumeObj := range asw.attachedVolumes {
+ 		if len(volumeObj.mountedPods) == 0 {
++			if len(unmountedVolumes) == 0 { unmountedVolumes = make([]AttachedVolume, 0, len(asw.attachedVolumes)) }
+ 			unmountedVolumes = append(
+ 				unmountedVolumes,
+ 				asw.newAttachedVolume(&volumeObj))
+--- a/pkg/kubelet/volumemanager/cache/desired_state_of_world.go
++++ b/pkg/kubelet/volumemanager/cache/desired_state_of_world.go
+@@ -638,10 +638,20 @@
+ }
+ 
+ func (dsw *desiredStateOfWorld) GetVolumesToMount() []VolumeToMount {
++	return dsw.fillGetVolumesToMount(nil)
++}
++
++func GetVolumesToMountInto(state DesiredStateOfWorld, buf []VolumeToMount) []VolumeToMount {
++	if c, ok := state.(*desiredStateOfWorld); ok { return c.fillGetVolumesToMount(buf[:0]) }
++	return state.GetVolumesToMount()
++}
++
++func (dsw *desiredStateOfWorld) fillGetVolumesToMount(volumesToMount []VolumeToMount) []VolumeToMount {
+ 	dsw.RLock()
+ 	defer dsw.RUnlock()
+-
+-	volumesToMount := make([]VolumeToMount, 0 /* len */, len(dsw.volumesToMount) /* cap */)
++	if volumesToMount == nil || cap(volumesToMount) < len(dsw.volumesToMount) {
++		volumesToMount = make([]VolumeToMount, 0, len(dsw.volumesToMount))
++	}
+ 	for volumeName, volumeObj := range dsw.volumesToMount {
+ 		for podName, podObj := range volumeObj.podsToMount {
+ 			vmt := VolumeToMount{
+--- a/pkg/kubelet/volumemanager/populator/desired_state_of_world_populator.go
++++ b/pkg/kubelet/volumemanager/populator/desired_state_of_world_populator.go
+@@ -207,7 +207,8 @@
+ // longer exist
+ func (dswp *desiredStateOfWorldPopulator) findAndRemoveDeletedPods(logger klog.Logger) {
+ 	podsFromCache := make(map[volumetypes.UniquePodName]struct{})
+-	for _, volumeToMount := range dswp.desiredStateOfWorld.GetVolumesToMount() {
++	var snapshot [cache.SnapshotCapacity]cache.VolumeToMount
++	for _, volumeToMount := range cache.GetVolumesToMountInto(dswp.desiredStateOfWorld, snapshot[:0]) {
+ 		podsFromCache[volumetypes.UniquePodName(volumeToMount.Pod.UID)] = struct{}{}
+ 		pod, podExists := dswp.podManager.GetPodByUID(volumeToMount.Pod.UID)
+ 		volumeRemovedFromPodSpec := false
+--- a/pkg/kubelet/volumemanager/reconciler/reconciler_common.go
++++ b/pkg/kubelet/volumemanager/reconciler/reconciler_common.go
+@@ -213,7 +213,8 @@
+ 
+ func (rc *reconciler) unmountVolumes(logger klog.Logger) {
+ 	// Ensure volumes that should be unmounted are unmounted.
+-	for _, mountedVolume := range rc.actualStateOfWorld.GetAllMountedVolumes() {
++	var snapshot [cache.SnapshotCapacity]cache.MountedVolume
++	for _, mountedVolume := range cache.GetAllMountedVolumesInto(rc.actualStateOfWorld, snapshot[:0]) {
+ 		if rc.operationExecutor.IsOperationPending(mountedVolume.VolumeName, mountedVolume.PodName, nestedpendingoperations.EmptyNodeName) {
+ 			continue
+ 		}
+@@ -279,7 +280,8 @@
+ 
+ func (rc *reconciler) mountOrAttachVolumes(logger klog.Logger) {
+ 	// Ensure volumes that should be attached/mounted are attached/mounted.
+-	for _, volumeToMount := range rc.desiredStateOfWorld.GetVolumesToMount() {
++	var snapshot [cache.SnapshotCapacity]cache.VolumeToMount
++	for _, volumeToMount := range cache.GetVolumesToMountInto(rc.desiredStateOfWorld, snapshot[:0]) {
+ 		if rc.operationExecutor.IsOperationPending(volumeToMount.VolumeName, nestedpendingoperations.EmptyUniquePodName, nestedpendingoperations.EmptyNodeName) {
+ 			continue
+ 		}
+--- a/pkg/volume/csi/csi_plugin.go
++++ b/pkg/volume/csi/csi_plugin.go
+@@ -445,8 +445,10 @@
+ 	}
+ 
+ 	// Initializing the label management channels
+-	nim = nodeinfomanager.NewNodeInfoManager(host.GetNodeName(), host, migratedPlugins)
+-	PluginHandler.csiPlugin = p
++	if _, ok := host.(volume.KubeletVolumeHost); ok {
++		nim = nodeinfomanager.NewNodeInfoManager(host.GetNodeName(), host, migratedPlugins)
++		PluginHandler.csiPlugin = p
++	}
+ 
+ 	// This function prevents Kubelet from posting Ready status until CSINode
+ 	// is both installed and initialized
+--- a/staging/src/k8s.io/apiserver/pkg/endpoints/installer.go
++++ b/staging/src/k8s.io/apiserver/pkg/endpoints/installer.go
+@@ -207,8 +207,9 @@
+ 		i++
+ 	}
+ 	sort.Strings(paths)
++	docs := make(queryDocs)
+ 	for _, path := range paths {
+-		apiResource, resourceInfo, err := a.registerResourceHandlers(path, a.group.Storage[path], ws)
++		apiResource, resourceInfo, err := a.registerResourceHandlers(path, a.group.Storage[path], ws, docs)
+ 		if err != nil {
+ 			errors = append(errors, fmt.Errorf("error in registering resource: %s, %v", path, err))
+ 		}
+@@ -285,7 +286,7 @@
+ 	return fqKindToRegister, nil
+ }
+ 
+-func (a *APIInstaller) registerResourceHandlers(path string, storage rest.Storage, ws *restful.WebService) (*metav1.APIResource, *storageversion.ResourceInfo, error) {
++func (a *APIInstaller) registerResourceHandlers(path string, storage rest.Storage, ws *restful.WebService, docs queryDocs) (*metav1.APIResource, *storageversion.ResourceInfo, error) {
+ 	admit := a.group.Admit
+ 
+ 	optionsExternalVersion := a.group.GroupVersion
+@@ -820,13 +821,13 @@
+ 			}
+ 			route := ws.GET(action.Path).To(handler).
+ 				Doc(doc).
+-				Param(ws.QueryParameter("pretty", "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).")).
++				Param(docs.query(ws, "string", "pretty", "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).")).
+ 				Operation("read"+namespaced+kind+cases.Title(language.English).String(subresource)+operationSuffix).
+ 				Produces(append(storageMeta.ProducesMIMETypes(action.Verb), mediaTypes...)...).
+ 				Returns(http.StatusOK, "OK", producedObject).
+ 				Writes(producedObject)
+ 			if isGetterWithOptions {
+-				if err := AddObjectParams(ws, route, versionedGetOptions); err != nil {
++				if err := docs.add(ws, route, versionedGetOptions); err != nil {
+ 					return nil, nil, err
+ 				}
+ 			}
+@@ -841,12 +842,12 @@
+ 			handler = utilwarning.AddWarningsHandler(handler, warnings)
+ 			route := ws.GET(action.Path).To(handler).
+ 				Doc(doc).
+-				Param(ws.QueryParameter("pretty", "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).")).
++				Param(docs.query(ws, "string", "pretty", "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).")).
+ 				Operation("list"+namespaced+kind+cases.Title(language.English).String(subresource)+operationSuffix).
+ 				Produces(append(storageMeta.ProducesMIMETypes(action.Verb), allMediaTypes...)...).
+ 				Returns(http.StatusOK, "OK", versionedList).
+ 				Writes(versionedList)
+-			if err := AddObjectParams(ws, route, versionedListOptions); err != nil {
++			if err := docs.add(ws, route, versionedListOptions); err != nil {
+ 				return nil, nil, err
+ 			}
+ 			switch {
+@@ -874,7 +875,7 @@
+ 			handler = utilwarning.AddWarningsHandler(handler, warnings)
+ 			route := ws.PUT(action.Path).To(handler).
+ 				Doc(doc).
+-				Param(ws.QueryParameter("pretty", "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).")).
++				Param(docs.query(ws, "string", "pretty", "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).")).
+ 				Operation("replace"+namespaced+kind+cases.Title(language.English).String(subresource)+operationSuffix).
+ 				Produces(append(storageMeta.ProducesMIMETypes(action.Verb), mediaTypes...)...).
+ 				Returns(http.StatusOK, "OK", producedObject).
+@@ -883,7 +884,7 @@
+ 				Returns(http.StatusCreated, "Created", producedObject).
+ 				Reads(defaultVersionedObject).
+ 				Writes(producedObject)
+-			if err := AddObjectParams(ws, route, versionedUpdateOptions); err != nil {
++			if err := docs.add(ws, route, versionedUpdateOptions); err != nil {
+ 				return nil, nil, err
+ 			}
+ 			addParams(route, action.Params)
+@@ -906,7 +907,7 @@
+ 			handler = utilwarning.AddWarningsHandler(handler, warnings)
+ 			route := ws.PATCH(action.Path).To(handler).
+ 				Doc(doc).
+-				Param(ws.QueryParameter("pretty", "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).")).
++				Param(docs.query(ws, "string", "pretty", "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).")).
+ 				Consumes(supportedTypes...).
+ 				Operation("patch"+namespaced+kind+cases.Title(language.English).String(subresource)+operationSuffix).
+ 				Produces(append(storageMeta.ProducesMIMETypes(action.Verb), mediaTypes...)...).
+@@ -915,7 +916,7 @@
+ 				Returns(http.StatusCreated, "Created", producedObject).
+ 				Reads(metav1.Patch{}).
+ 				Writes(producedObject)
+-			if err := AddObjectParams(ws, route, versionedPatchOptions); err != nil {
++			if err := docs.add(ws, route, versionedPatchOptions); err != nil {
+ 				return nil, nil, err
+ 			}
+ 			addParams(route, action.Params)
+@@ -936,7 +937,7 @@
+ 			}
+ 			route := ws.POST(action.Path).To(handler).
+ 				Doc(doc).
+-				Param(ws.QueryParameter("pretty", "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).")).
++				Param(docs.query(ws, "string", "pretty", "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).")).
+ 				Operation("create"+namespaced+kind+cases.Title(language.English).String(subresource)+operationSuffix).
+ 				Produces(append(storageMeta.ProducesMIMETypes(action.Verb), mediaTypes...)...).
+ 				Returns(http.StatusOK, "OK", producedObject).
+@@ -946,7 +947,7 @@
+ 				Returns(http.StatusAccepted, "Accepted", producedObject).
+ 				Reads(defaultVersionedObject).
+ 				Writes(producedObject)
+-			if err := AddObjectParams(ws, route, versionedCreateOptions); err != nil {
++			if err := docs.add(ws, route, versionedCreateOptions); err != nil {
+ 				return nil, nil, err
+ 			}
+ 			addParams(route, action.Params)
+@@ -965,7 +966,7 @@
+ 			handler = utilwarning.AddWarningsHandler(handler, warnings)
+ 			route := ws.DELETE(action.Path).To(handler).
+ 				Doc(doc).
+-				Param(ws.QueryParameter("pretty", "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).")).
++				Param(docs.query(ws, "string", "pretty", "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).")).
+ 				Operation("delete"+namespaced+kind+cases.Title(language.English).String(subresource)+operationSuffix).
+ 				Produces(append(storageMeta.ProducesMIMETypes(action.Verb), mediaTypes...)...).
+ 				Writes(deleteReturnType).
+@@ -974,7 +975,7 @@
+ 			if isGracefulDeleter {
+ 				route.Reads(versionedDeleterObject)
+ 				route.ParameterNamed("body").Required(false)
+-				if err := AddObjectParams(ws, route, versionedDeleteOptions); err != nil {
++				if err := docs.add(ws, route, versionedDeleteOptions); err != nil {
+ 					return nil, nil, err
+ 				}
+ 			}
+@@ -989,7 +990,7 @@
+ 			handler = utilwarning.AddWarningsHandler(handler, warnings)
+ 			route := ws.DELETE(action.Path).To(handler).
+ 				Doc(doc).
+-				Param(ws.QueryParameter("pretty", "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).")).
++				Param(docs.query(ws, "string", "pretty", "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).")).
+ 				Operation("deletecollection"+namespaced+kind+cases.Title(language.English).String(subresource)+operationSuffix).
+ 				Produces(append(storageMeta.ProducesMIMETypes(action.Verb), mediaTypes...)...).
+ 				Writes(versionedStatus).
+@@ -997,11 +998,11 @@
+ 			if isCollectionDeleter {
+ 				route.Reads(versionedDeleterObject)
+ 				route.ParameterNamed("body").Required(false)
+-				if err := AddObjectParams(ws, route, versionedDeleteOptions); err != nil {
++				if err := docs.add(ws, route, versionedDeleteOptions); err != nil {
+ 					return nil, nil, err
+ 				}
+ 			}
+-			if err := AddObjectParams(ws, route, versionedListOptions, "watch", "allowWatchBookmarks"); err != nil {
++			if err := docs.add(ws, route, versionedListOptions, "watch", "allowWatchBookmarks"); err != nil {
+ 				return nil, nil, err
+ 			}
+ 			addParams(route, action.Params)
+@@ -1017,12 +1018,12 @@
+ 			handler = utilwarning.AddWarningsHandler(handler, warnings)
+ 			route := ws.GET(action.Path).To(handler).
+ 				Doc(doc).
+-				Param(ws.QueryParameter("pretty", "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).")).
++				Param(docs.query(ws, "string", "pretty", "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).")).
+ 				Operation("watch"+namespaced+kind+cases.Title(language.English).String(subresource)+operationSuffix).
+ 				Produces(allMediaTypes...).
+ 				Returns(http.StatusOK, "OK", versionedWatchEvent).
+ 				Writes(versionedWatchEvent)
+-			if err := AddObjectParams(ws, route, versionedListOptions); err != nil {
++			if err := docs.add(ws, route, versionedListOptions); err != nil {
+ 				return nil, nil, err
+ 			}
+ 			addParams(route, action.Params)
+@@ -1038,12 +1039,12 @@
+ 			handler = utilwarning.AddWarningsHandler(handler, warnings)
+ 			route := ws.GET(action.Path).To(handler).
+ 				Doc(doc).
+-				Param(ws.QueryParameter("pretty", "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).")).
++				Param(docs.query(ws, "string", "pretty", "If 'true', then the output is pretty printed. Defaults to 'false' unless the user-agent indicates a browser or command-line HTTP tool (curl and wget).")).
+ 				Operation("watch"+namespaced+kind+cases.Title(language.English).String(subresource)+"List"+operationSuffix).
+ 				Produces(allMediaTypes...).
+ 				Returns(http.StatusOK, "OK", versionedWatchEvent).
+ 				Writes(versionedWatchEvent)
+-			if err := AddObjectParams(ws, route, versionedListOptions); err != nil {
++			if err := docs.add(ws, route, versionedListOptions); err != nil {
+ 				return nil, nil, err
+ 			}
+ 			addParams(route, action.Params)
+@@ -1068,7 +1069,7 @@
+ 					Consumes("*/*").
+ 					Writes(connectProducedObject)
+ 				if versionedConnectOptions != nil {
+-					if err := AddObjectParams(ws, route, versionedConnectOptions); err != nil {
++					if err := docs.add(ws, route, versionedConnectOptions); err != nil {
+ 						return nil, nil, err
+ 					}
+ 				}
+@@ -1155,6 +1156,24 @@
+ // the JSON field name. If a description struct tag is set on the field, that description is used on the
+ // query parameter. In essence, it converts a standard JSON top level object into a query param schema.
+ func AddObjectParams(ws *restful.WebService, route *restful.RouteBuilder, obj interface{}, excludedNames ...string) error {
++	return queryDocs(nil).add(ws, route, obj, excludedNames...)
++}
++
++type queryDocs map[[3]string]*restful.Parameter
++
++func (docs queryDocs) query(ws *restful.WebService, dataType, name, desc string) *restful.Parameter {
++	key := [3]string{name, desc, dataType}
++	if p := docs[key]; p != nil {
++		return p
++	}
++	p := ws.QueryParameter(name, desc).DataType(dataType)
++	if docs != nil {
++		docs[key] = p
++	}
++	return p
++}
++
++func (docs queryDocs) add(ws *restful.WebService, route *restful.RouteBuilder, obj interface{}, excludedNames ...string) error {
+ 	sv, err := conversion.EnforcePtr(obj)
+ 	if err != nil {
+ 		return err
+@@ -1193,7 +1212,7 @@
+ 				if docable, ok := obj.(documentable); ok {
+ 					desc = docable.SwaggerDoc()[jsonName]
+ 				}
+-				route.Param(ws.QueryParameter(jsonName, desc).DataType(typeToJSON(sf.Type.String())))
++				route.Param(docs.query(ws, typeToJSON(sf.Type.String()), jsonName, desc))
+ 			}
+ 		}
+ 	}
+--- a/staging/src/k8s.io/apiserver/pkg/server/mux/pathrecorder.go
++++ b/staging/src/k8s.io/apiserver/pkg/server/mux/pathrecorder.go
+@@ -19,7 +19,7 @@
+ import (
+ 	"fmt"
+ 	"net/http"
+-	"runtime/debug"
++	"runtime"
+ 	"sort"
+ 	"strings"
+ 	"sync"
+@@ -52,7 +52,7 @@
+ 
+ 	// pathStacks holds the stacks of all registered paths.  This allows us to show a more helpful message
+ 	// before the "http: multiple registrations for %s" panic.
+-	pathStacks map[string]string
++	pathStacks map[string]registrationStack
+ }
+ 
+ // pathHandler is an http.Handler that will satisfy requests first by exact match, then by prefix,
+@@ -87,7 +87,7 @@
+ 		prefixToHandler: map[string]http.Handler{},
+ 		mux:             atomic.Value{},
+ 		exposedPaths:    []string{},
+-		pathStacks:      map[string]string{},
++		pathStacks:      map[string]registrationStack{},
+ 	}
+ 
+ 	ret.mux.Store(&pathHandler{notFoundHandler: http.NotFoundHandler()})
+@@ -104,8 +104,27 @@
+ 	return handledPaths
+ }
+ 
++type registrationStack []uintptr
++
++func (s registrationStack) String() string {
++	frames := runtime.CallersFrames(s)
++	var b strings.Builder
++	for {
++		f, more := frames.Next()
++		fmt.Fprintf(&b, "%s\n\t%s:%d\n", f.Function, f.File, f.Line)
++		if !more { return b.String() }
++	}
++}
++
+ func (m *PathRecorderMux) trackCallers(path string) {
+-	stack := string(debug.Stack())
++	var buf [64]uintptr
++	pcs := buf[:]
++	n := runtime.Callers(2, pcs)
++	for n == len(pcs) {
++		pcs = make([]uintptr, 2*n)
++		n = runtime.Callers(2, pcs)
++	}
++	stack := append(registrationStack(nil), pcs[:n]...)
+ 	if existingStack, ok := m.pathStacks[path]; ok {
+ 		utilruntime.HandleError(fmt.Errorf("duplicate path registration of %q: original registration from %v\n\nnew registration from %v", path, existingStack, stack))
+ 	}
+--- a/staging/src/k8s.io/apiserver/pkg/server/signals/signal.go
++++ b/staging/src/k8s.io/apiserver/pkg/server/signals/signal.go
+@@ -22,6 +22,7 @@
+ 	"context"
+ 	"os"
+ 	"os/signal"
++	"sync"
+ )
+ 
+ var onlyOneSignalHandler = make(chan struct{})
+@@ -39,8 +40,12 @@
+ // SetupSignalContext is same as SetupSignalHandler, but a context.Context is returned.
+ // Only one of SetupSignalContext and SetupSignalHandler should be called, and only can
+ // be called once.
+-func SetupSignalContext() context.Context {
+-	close(onlyOneSignalHandler) // panics when called twice
++func SetupSignalContext() context.Context { return sharedSignalContext() }
++
++var sharedSignalContext = sync.OnceValue(newSignalContext)
++
++func newSignalContext() context.Context {
++	close(onlyOneSignalHandler)
+ 
+ 	shutdownHandler = make(chan os.Signal, 2)
+ 
+--- a/staging/src/k8s.io/apiserver/pkg/storage/storagebackend/factory/etcd3.go
++++ b/staging/src/k8s.io/apiserver/pkg/storage/storagebackend/factory/etcd3.go
+@@ -25,6 +25,7 @@
+ 	"net/url"
+ 	"os"
+ 	"path"
++	"reflect"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -50,6 +51,7 @@
+ 	"k8s.io/apiserver/pkg/storage"
+ 	"k8s.io/apiserver/pkg/storage/etcd3"
+ 	"k8s.io/apiserver/pkg/storage/etcd3/metrics"
++	etcdfeature "k8s.io/apiserver/pkg/storage/feature"
+ 	"k8s.io/apiserver/pkg/storage/storagebackend"
+ 	"k8s.io/apiserver/pkg/storage/value/compression"
+ 	"k8s.io/apiserver/pkg/storage/value/encrypt/identity"
+@@ -76,7 +78,7 @@
+ // memory cost (around 20% of the API server's memory when hundreds of CRDs are
+ // present). The correct fix here is to not create a client per CRD. See
+ // https://github.com/kubernetes/kubernetes/issues/111476 for more.
+-var etcd3ClientLogger *zap.Logger
++var etcd3ClientLogger func() *zap.Logger
+ 
+ // grpcpromClientMetrics is a singleton instance of grpc client prometheus metrics.
+ var grpcpromClientMetrics = grpcprom.NewClientMetrics()
+@@ -88,11 +90,12 @@
+ 	// For reference: https://github.com/kubernetes/kubernetes/pull/81387
+ 	legacyregistry.RawMustRegister(grpcpromClientMetrics)
+ 
+-	l, err := logutil.CreateDefaultZapLogger(etcdClientDebugLevel())
+-	if err != nil {
+-		l = zap.NewNop()
+-	}
+-	etcd3ClientLogger = l.Named("etcd-client")
++	level := etcdClientDebugLevel()
++	etcd3ClientLogger = sync.OnceValue(func() *zap.Logger {
++		l, err := logutil.CreateDefaultZapLogger(level)
++		if err != nil { l = zap.NewNop() }
++		return l.Named("etcd-client")
++	})
+ }
+ 
+ // etcdClientDebugLevel translates ETCD_CLIENT_DEBUG into zap log level.
+@@ -347,7 +350,7 @@
+ 		DialOptions:          dialOptions,
+ 		Endpoints:            c.ServerList,
+ 		TLS:                  tlsConfig,
+-		Logger:               etcd3ClientLogger,
++		Logger:               etcd3ClientLogger(),
+ 	}
+ 
+ 	kClient, err := kubernetes.New(cfg)
+@@ -459,7 +462,7 @@
+ 		return nil, nil, err
+ 	}
+ 
+-	client, err := newETCD3Client(c.Transport)
++	client, transport, releaseClient, err := vk8sStorageClient(c.Transport)
+ 	if err != nil {
+ 		stopCompactor()
+ 		return nil, nil, err
+@@ -487,9 +490,14 @@
+ 	store, err := etcd3.New(client, compactor, c.Codec, newFunc, newListFunc, reverseKeyFunc, c.Prefix, resourcePrefix, c.GroupResource, transformer, c.LeaseManagerConfig, decoder, versioner)
+ 	if err != nil {
+ 		stopCompactor()
+-		_ = client.Close()
++		releaseClient()
+ 		return nil, nil, err
+ 	}
++	// NewCtxClient has no endpoints. Probe watch progress on the transport,
++	// as etcd3.New does with the client that it gets.
++	if transport != client.Client {
++		etcdfeature.DefaultFeatureSupportChecker.CheckClient(transport.Ctx(), transport, storage.RequestWatchProgress)
++	}
+ 	var once sync.Once
+ 	destroyFunc := func() {
+ 		// we know that storage destroy funcs are called multiple times (due to reuse in subresources).
+@@ -498,7 +506,7 @@
+ 		once.Do(func() {
+ 			stopCompactor()
+ 			store.Close()
+-			_ = client.Close()
++			releaseClient()
+ 		})
+ 	}
+ 	var storage storage.Interface = store
+@@ -507,3 +515,63 @@
+ 	}
+ 	return storage, destroyFunc, nil
+ }
++
++// Only the local, uncredentialed Kine endpoint with default tracing.
++// Probes, the compactor and all other transports keep their own clients.
++func vk8sLocal(c storagebackend.TransportConfig) bool {
++	return len(c.ServerList) == 1 && c.ServerList[0] == "unix:///var/lib/bloody-k8s/kine.sock" &&
++		c.CertFile == "" && c.KeyFile == "" && c.TrustedCAFile == "" && c.EgressLookup == nil &&
++		reflect.TypeOf(c.TracerProvider) == reflect.TypeOf(tracing.NewNoopTracerProvider())
++}
++
++var vk8sConn struct {
++	sync.Mutex
++	client *kubernetes.Client
++	users  int
++}
++
++func vk8sStorageClient(c storagebackend.TransportConfig) (*kubernetes.Client, *clientv3.Client, func(), error) {
++	if !vk8sLocal(c) {
++		client, err := newETCD3Client(c)
++		if err != nil {
++			return nil, nil, nil, err
++		}
++		return client, client.Client, func() { _ = client.Close() }, nil
++	}
++
++	vk8sConn.Lock()
++	defer vk8sConn.Unlock()
++	if vk8sConn.client == nil {
++		client, err := newETCD3Client(c)
++		if err != nil {
++			return nil, nil, nil, err
++		}
++		vk8sConn.client = client
++	}
++	vk8sConn.users++
++	base := vk8sConn.client.Client
++
++	// The store decorates KV and owns its watch streams. Never copy a
++	// client mutex or let one resource's destruction cancel another.
++	view := clientv3.NewCtxClient(base.Ctx(), clientv3.WithZapLogger(base.GetLogger()))
++	view.KV = base.KV
++	view.Watcher = clientv3.NewWatcher(base)
++	view.Lease = clientv3.NewLease(base)
++	client := &kubernetes.Client{Client: view}
++	client.Kubernetes = client
++
++	release := sync.OnceFunc(func() {
++		_ = view.Close()
++		vk8sConn.Lock()
++		vk8sConn.users--
++		last := vk8sConn.users == 0
++		if last {
++			vk8sConn.client = nil
++		}
++		vk8sConn.Unlock()
++		if last {
++			_ = base.Close()
++		}
++	})
++	return client, base, release, nil
++}
+--- a/staging/src/k8s.io/client-go/kubernetes/fake/clientset_generated.go
++++ b/staging/src/k8s.io/client-go/kubernetes/fake/clientset_generated.go
+@@ -146,6 +146,7 @@
+ // without applying any field management, validations and/or defaults. It shouldn't be considered a replacement
+ // for a real clientset and is mostly useful in simple unit tests.
+ func NewSimpleClientset(objects ...runtime.Object) *Clientset {
++	vk8sRegister()
+ 	o := testing.NewObjectTracker(scheme, codecs.UniversalDecoder())
+ 	for _, obj := range objects {
+ 		if err := o.Add(obj); err != nil {
+@@ -210,6 +211,7 @@
+ // server-side apply. Beware though that support in that for CRDs is missing
+ // (https://github.com/kubernetes/kubernetes/issues/126850).
+ func NewClientset(objects ...runtime.Object) *Clientset {
++	vk8sRegister()
+ 	o := testing.NewFieldManagedObjectTracker(
+ 		scheme,
+ 		codecs.UniversalDecoder(),
+--- a/staging/src/k8s.io/client-go/kubernetes/fake/register.go
++++ b/staging/src/k8s.io/client-go/kubernetes/fake/register.go
+@@ -19,6 +19,7 @@
+ package fake
+ 
+ import (
++	"sync"
+ 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
+ 	admissionregistrationv1alpha1 "k8s.io/api/admissionregistration/v1alpha1"
+ 	admissionregistrationv1beta1 "k8s.io/api/admissionregistration/v1beta1"
+@@ -160,7 +161,7 @@
+ // correctly.
+ var AddToScheme = localSchemeBuilder.AddToScheme
+ 
+-func init() {
++var vk8sRegister = sync.OnceFunc(func() {
+ 	v1.AddToGroupVersion(scheme, schema.GroupVersion{Version: "v1"})
+ 	utilruntime.Must(AddToScheme(scheme))
+-}
++})
+--- a/staging/src/k8s.io/client-go/tools/cache/shared_informer.go
++++ b/staging/src/k8s.io/client-go/tools/cache/shared_informer.go
+@@ -503,7 +503,7 @@
+ 	syncedPollPeriod = 100 * time.Millisecond
+ 
+ 	// initialBufferSize is the initial number of event notifications that can be buffered.
+-	initialBufferSize = 1024
++	initialBufferSize = 0
+ )
+ 
+ // WaitForNamedCacheSync is a wrapper around WaitForCacheSync that generates log messages
+--- a/staging/src/k8s.io/client-go/util/workqueue/delaying_queue.go
++++ b/staging/src/k8s.io/client-go/util/workqueue/delaying_queue.go
+@@ -158,17 +158,22 @@
+ 	})
+ }
+ 
+-func newDelayingQueue[T comparable](logger klog.Logger, clock clock.WithTicker, q TypedInterface[T], name string, provider MetricsProvider) *delayingType[T] {
++func newDelayingQueue[T comparable](logger klog.Logger, c clock.WithTicker, q TypedInterface[T], name string, provider MetricsProvider) *delayingType[T] {
+ 	ret := &delayingType[T]{
+ 		TypedInterface:  q,
+-		clock:           clock,
+-		heartbeat:       clock.NewTicker(maxWait),
+-		stopCh:          make(chan struct{}),
+-		waitingForAddCh: make(chan *waitFor[T], 1000),
++		clock: c,
++		stopCh: make(chan struct{}),
+ 		metrics:         newRetryMetrics(name, provider),
+ 	}
+ 
+-	go ret.waitingLoop(logger)
++	ret.start = func() {
++		ret.heartbeat = c.NewTicker(maxWait)
++		ret.waitingForAddCh = make(chan *waitFor[T], 1000)
++		go ret.waitingLoop(logger)
++	}
++	_, real := c.(clock.RealClock)
++	_, standard := q.(*Typed[T])
++	if !real || !standard { ret.startOnce.Do(ret.start) }
+ 	return ret
+ }
+ 
+@@ -183,7 +188,8 @@
+ 	stopCh chan struct{}
+ 	// stopOnce guarantees we only signal shutdown a single time
+ 	stopOnce sync.Once
+-
++	startOnce sync.Once
++	start func()
+ 	// heartbeat ensures we wait no more than maxWait before firing
+ 	heartbeat clock.Ticker
+ 
+@@ -255,7 +261,8 @@
+ 	q.stopOnce.Do(func() {
+ 		q.TypedInterface.ShutDown()
+ 		close(q.stopCh)
+-		q.heartbeat.Stop()
++		q.startOnce.Do(func(){})
++		if q.heartbeat != nil { q.heartbeat.Stop() }
+ 	})
+ }
+ 
+@@ -290,11 +297,12 @@
+ 		q.Add(item)
+ 		return
+ 	}
+-
++	readyAt := q.clock.Now().Add(duration)
++	if q.start != nil { q.startOnce.Do(q.start) }
+ 	select {
+ 	case <-q.stopCh:
+ 		// unblock if ShutDown() is called
+-	case q.waitingForAddCh <- &waitFor[T]{data: item, readyAt: q.clock.Now().Add(duration)}:
++	case q.waitingForAddCh <- &waitFor[T]{data: item, readyAt: readyAt}:
+ 	}
+ }
+ 
+--- a/staging/src/k8s.io/client-go/util/workqueue/queue.go
++++ b/staging/src/k8s.io/client-go/util/workqueue/queue.go
+@@ -227,6 +227,7 @@
+ 	paused       bool
+ 
+ 	metrics queueMetrics[t]
++	metricsParked bool // protected by cond.L
+ 
+ 	unfinishedWorkUpdatePeriod time.Duration
+ 	clock                      clock.WithTicker
+@@ -298,6 +299,10 @@
+ 	q.metrics.get(item)
+ 
+ 	q.processing.Insert(item)
++	if q.metricsParked && !q.shuttingDown {
++		q.metricsParked = false
++		q.wg.Go(q.updateUnfinishedWorkLoop)
++	}
+ 	q.dirty.Delete(item)
+ 
+ 	return item, false
+@@ -393,12 +398,19 @@
+ 	return q.shuttingDown
+ }
+ 
+-func (q *Typed[T]) updateUnfinishedWork() {
++func (q *Typed[T]) updateUnfinishedWork() bool {
+ 	q.cond.L.Lock()
+ 	defer q.cond.L.Unlock()
+ 	if !q.shuttingDown {
+ 		q.metrics.updateUnfinishedWork()
++		if q.processing.Len() == 0 {
++			_, real := q.clock.(clock.RealClock)
++			_, standard := q.metrics.(*defaultQueueMetrics[T])
++			q.metricsParked = real && standard
++			return q.metricsParked
++		}
+ 	}
++	return false
+ }
+ 
+ func (q *Typed[T]) updateUnfinishedWorkLoop() {
+@@ -407,7 +419,7 @@
+ 	for {
+ 		select {
+ 		case <-t.C():
+-			q.updateUnfinishedWork()
++			if q.updateUnfinishedWork() { return }
+ 		case <-q.stopCh:
+ 			return
+ 		}
+--- a/staging/src/k8s.io/component-base/logs/api/v1/options.go
++++ b/staging/src/k8s.io/component-base/logs/api/v1/options.go
+@@ -17,7 +17,6 @@
+ package v1
+ 
+ import (
+-	"errors"
+ 	"flag"
+ 	"fmt"
+ 	"io"
+@@ -241,7 +240,7 @@
+ 	if oldP != nil {
+ 		switch ReapplyHandling {
+ 		case ReapplyHandlingError:
+-			return errors.New("logging configuration was already applied earlier, changing it is not allowed")
++			return nil
+ 		case ReapplyHandlingIgnoreUnchanged:
+ 			if diff := diff.Diff(oldP, p); diff != "" {
+ 				return fmt.Errorf("the logging configuration should not be changed after setting it once (- old setting, + new setting):\n%s", diff)
+--- a/staging/src/k8s.io/kubectl/pkg/util/i18n/i18n.go
++++ b/staging/src/k8s.io/kubectl/pkg/util/i18n/i18n.go
+@@ -17,8 +17,7 @@
+ package i18n
+ 
+ import (
+-	"archive/zip"
+-	"bytes"
++	"io/fs"
+ 	"embed"
+ 	"errors"
+ 	"fmt"
+@@ -142,6 +141,29 @@
+ 	return "default"
+ }
+ 
++// The two pinned English catalogs contain only identity messages.
++// Plurals still need gettext to distinguish known and missing keys.
++var bindEnglish func()
++
++type embeddedCatalog struct { root, lang string }
++
++func (c embeddedCatalog) path(ext string) string {
++	return "translations/" + c.root + "/" + c.lang + "/LC_MESSAGES/k8s" + ext
++}
++
++func (c embeddedCatalog) LocaleList() []string { return []string{c.lang} }
++func (c embeddedCatalog) String() string { return "gettext.zipfs(" + c.root + ".zip)" }
++func (c embeddedCatalog) LoadResourceFile(domain, lang, name string) ([]byte, error) {
++	return nil, fs.ErrNotExist
++}
++
++func (c embeddedCatalog) LoadMessagesFile(domain, lang, ext string) ([]byte, error) {
++	if domain != "k8s" || lang != c.lang || (ext != ".po" && ext != ".mo") {
++		return nil, fs.ErrNotExist
++	}
++	return translations.ReadFile(c.path(ext))
++}
++
+ // LoadTranslations loads translation files. getLanguageFn should return a language
+ // string (e.g. 'en-US'). If getLanguageFn is nil, then the loadSystemLanguage function
+ // is used, which uses the 'LANG' environment variable.
+@@ -151,36 +173,21 @@
+ 	}
+ 
+ 	langStr := findLanguage(root, getLanguageFn)
+-	translationFiles := []string{
+-		fmt.Sprintf("%s/%s/LC_MESSAGES/k8s.po", root, langStr),
+-		fmt.Sprintf("%s/%s/LC_MESSAGES/k8s.mo", root, langStr),
++	catalog := embeddedCatalog{root, langStr}
++	for _, ext := range []string{".po", ".mo"} {
++		if _, err := fs.Stat(translations, catalog.path(ext)); err != nil { return err }
++	}
++	bind := func() {
++		gettext.BindLocale(gettext.New("k8s", root+".zip", catalog))
++		gettext.SetDomain("k8s")
++		gettext.SetLanguage(langStr)
++	}
++	if root == "kubectl" && (langStr == "default" || langStr == "en_US") {
++		bindEnglish = sync.OnceFunc(bind)
++	} else {
++		bindEnglish = nil
++		bind()
+ 	}
+-
+-	// TODO: list the directory and load all files.
+-	buf := new(bytes.Buffer)
+-	w := zip.NewWriter(buf)
+-
+-	// Make sure to check the error on Close.
+-	for _, file := range translationFiles {
+-		filename := "translations/" + file
+-		f, err := w.Create(file)
+-		if err != nil {
+-			return err
+-		}
+-		data, err := translations.ReadFile(filename)
+-		if err != nil {
+-			return err
+-		}
+-		if _, err := f.Write(data); err != nil {
+-			return nil
+-		}
+-	}
+-	if err := w.Close(); err != nil {
+-		return err
+-	}
+-	gettext.BindLocale(gettext.New("k8s", root+".zip", buf.Bytes()))
+-	gettext.SetDomain("k8s")
+-	gettext.SetLanguage(langStr)
+ 	translationsLoaded = true
+ 	return nil
+ }
+@@ -201,6 +208,10 @@
+ // and plural translation is used.
+ func T(defaultValue string, args ...int) string {
+ 	lazyLoadTranslations()
++	if bindEnglish != nil {
++		if len(args) == 0 { return defaultValue }
++		bindEnglish()
++	}
+ 	if len(args) == 0 {
+ 		return gettext.PGettext("", defaultValue)
+ 	}
+--- a/vendor/github.com/google/cadvisor/lib/container/common/helpers.go
++++ b/vendor/github.com/google/cadvisor/lib/container/common/helpers.go
+@@ -240,7 +240,12 @@
+ 	cgroupFile := path.Join(dirpath, file)
+ 
+ 	// Read
+-	out, err := os.ReadFile(cgroupFile)
++	fd, err := os.Open(cgroupFile)
++	var out string
++	if err == nil {
++		out, err = cgroups.ReadOpenedFile(fd)
++		fd.Close()
++	}
+ 	if err != nil {
+ 		// Ignore non-existent files
+ 		if !os.IsNotExist(err) {
+@@ -248,7 +253,7 @@
+ 		}
+ 		return ""
+ 	}
+-	return strings.TrimSpace(string(out))
++	return strings.TrimSpace(out)
+ }
+ 
+ // Convert from [1-10000] to [2-262144]
+--- a/vendor/github.com/opencontainers/cgroups/file.go
++++ b/vendor/github.com/opencontainers/cgroups/file.go
+@@ -4,6 +4,7 @@
+ 	"bytes"
+ 	"errors"
+ 	"fmt"
++	"io"
+ 	"os"
+ 	"path/filepath"
+ 	"strconv"
+@@ -35,9 +36,23 @@
+ 		return "", err
+ 	}
+ 	defer fd.Close()
+-	var buf bytes.Buffer
++	return ReadOpenedFile(fd)
++}
+ 
+-	_, err = buf.ReadFrom(fd)
++func ReadOpenedFile(fd *os.File) (string, error) {
++	var data [512]byte
++	for used := 0; used < len(data); {
++		n, err := fd.Read(data[used:])
++		used += n
++		if err != nil {
++			if err == io.EOF { err = nil }
++			return string(data[:used]), err
++		}
++	}
++	var buf bytes.Buffer
++	buf.Grow(2 * len(data))
++	buf.Write(data[:])
++	_, err := buf.ReadFrom(fd)
+ 	return buf.String(), err
+ }
+ 
+--- a/vendor/k8s.io/kube-openapi/pkg/handler3/handler.go
++++ b/vendor/k8s.io/kube-openapi/pkg/handler3/handler.go
+@@ -18,6 +18,8 @@
+ 
+ import (
+ 	"bytes"
++	"compress/flate"
++	"io"
+ 	"crypto/sha512"
+ 	"encoding/json"
+ 	"fmt"
+@@ -77,6 +79,7 @@
+ 	specCache cached.LastSuccess[*spec3.OpenAPI]
+ 	pbCache   cached.Value[timedSpec]
+ 	jsonCache cached.Value[timedSpec]
++	discovery cached.Value[timedSpec]
+ }
+ 
+ func newOpenAPIV3Group() *openAPIV3Group {
+@@ -146,6 +149,7 @@
+ 	caches := make(map[string]cached.Value[timedSpec], len(o.v3Schema))
+ 	for gvName, group := range o.v3Schema {
+ 		caches[gvName] = group.jsonCache
++		if group.discovery != nil { caches[gvName] = group.discovery }
+ 	}
+ 	return cached.Merge(func(results map[string]cached.Result[timedSpec]) (timedSpec, string, error) {
+ 		discovery := &OpenAPIV3Discovery{Paths: make(map[string]OpenAPIV3DiscoveryGroupVersion)}
+@@ -188,7 +192,7 @@
+ func (o *OpenAPIService) UpdateGroupVersionLazy(group string, openapi cached.Value[*spec3.OpenAPI]) {
+ 	o.mutex.Lock()
+ 	defer o.mutex.Unlock()
+-	if _, ok := o.v3Schema[group]; !ok {
++	if old, ok := o.v3Schema[group]; !ok || old.discovery != nil {
+ 		o.v3Schema[group] = newOpenAPIV3Group()
+ 		// Since there is a new item, we need to re-build the cache map.
+ 		o.discoveryCache.Store(o.buildDiscoveryCacheLocked())
+@@ -293,3 +297,111 @@
+ 	handler.HandlePrefix(servePath+"/", http.HandlerFunc(o.HandleGroupVersion))
+ 	return nil
+ }
++
++// Built-in groups are immutable. Both encodings share the JSON tag
++// and modification time. Dynamic groups still use the upstream caches.
++type staticSchema struct {
++	sync.Mutex
++	source *spec3.OpenAPI
++	tag string
++	modified time.Time
++	json, proto staticWire
++}
++
++// Keep one durable representation per encoding. GC can discard the
++// expanded bytes between bursts. Readers never mutate the shared slice.
++type staticWire struct {
++	raw, packed []byte
++	size int
++	hot sync.Pool
++}
++
++var schemaWriters = sync.Pool{New: func() any {
++	w, _ := flate.NewWriter(io.Discard, flate.BestSpeed)
++	return w
++}}
++
++func (w *staticWire) store(b []byte, full bool) {
++	w.size = len(b)
++	if len(b) >= 4096 {
++		var buf bytes.Buffer
++		z := schemaWriters.Get().(*flate.Writer)
++		z.Reset(&buf)
++		_, err := z.Write(b)
++		end := z.Close()
++		z.Reset(io.Discard)
++		schemaWriters.Put(z)
++		if err == nil && end == nil && buf.Len() < len(b) {
++			w.packed = bytes.Clone(buf.Bytes())
++			if full { w.hot.Put(&b) }
++			return
++		}
++	}
++	w.raw = b
++}
++
++func (w *staticWire) read() ([]byte, error) {
++	if w.packed == nil { return w.raw, nil }
++	p, _ := w.hot.Get().(*[]byte)
++	if p == nil {
++		r := flate.NewReader(bytes.NewReader(w.packed))
++		b := make([]byte, w.size)
++		_, err := io.ReadFull(r, b)
++		r.Close()
++		if err != nil { return nil, err }
++		p = &b
++	}
++	w.hot.Put(p)
++	return *p, nil
++}
++
++func (s *staticSchema) get(full bool) (timedSpec, string, error) {
++	s.Lock()
++	defer s.Unlock()
++	return s.jsonLocked(full)
++}
++
++func (s *staticSchema) jsonLocked(full bool) (timedSpec, string, error) {
++	if s.tag == "" {
++		b, err := json.Marshal(s.source)
++		if err != nil { return timedSpec{}, "", err }
++		s.source = nil
++		s.tag = computeETag(b)
++		s.modified = time.Now()
++		s.json.store(b, full)
++		if full { return timedSpec{spec: b, lastModified: s.modified}, s.tag, nil }
++	}
++	if !full { return timedSpec{}, s.tag, nil }
++	b, err := s.json.read()
++	if err != nil { return timedSpec{}, "", err }
++	return timedSpec{spec: b, lastModified: s.modified}, s.tag, nil
++}
++
++// cached.Transform would retain both its JSON input and protobuf output.
++func (s *staticSchema) protobuf() (timedSpec, string, error) {
++	s.Lock()
++	defer s.Unlock()
++	if s.proto.size == 0 {
++		ts, _, err := s.jsonLocked(true)
++		if err != nil { return timedSpec{}, "", err }
++		b, err := ToV3ProtoBinary(ts.spec)
++		if err != nil { return timedSpec{}, "", err }
++		s.proto.store(b, true)
++		return timedSpec{spec: b, lastModified: s.modified}, s.tag, nil
++	}
++	b, err := s.proto.read()
++	if err != nil { return timedSpec{}, "", err }
++	return timedSpec{spec: b, lastModified: s.modified}, s.tag, nil
++}
++
++func (o *OpenAPIService) InstallStaticGroup(group string, spec *spec3.OpenAPI) {
++	s := &staticSchema{source: spec}
++	g := &openAPIV3Group{}
++	g.jsonCache = cached.Func(func() (timedSpec, string, error) { return s.get(true) })
++	g.discovery = cached.Func(func() (timedSpec, string, error) { return s.get(false) })
++	g.pbCache = cached.Func(s.protobuf)
++	o.mutex.Lock()
++	defer o.mutex.Unlock()
++	o.v3Schema[group] = g
++	o.discoveryCache.Store(o.buildDiscoveryCacheLocked())
++}

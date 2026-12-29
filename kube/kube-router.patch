@@ -1,0 +1,158 @@
+--- a/pkg/cmd/kube-router.go
++++ b/pkg/cmd/kube-router.go
+@@ -1,3 +1,4 @@
++// Modified by vk8s for network policy only. See src/guest/firewall.bend.
+ package cmd
+ 
+ import (
+@@ -10,12 +11,8 @@
+ 	"syscall"
+ 	"time"
+ 
+-	"github.com/cloudnativelabs/kube-router/v2/pkg/controllers/lballoc"
+ 	"github.com/cloudnativelabs/kube-router/v2/pkg/controllers/netpol"
+-	"github.com/cloudnativelabs/kube-router/v2/pkg/controllers/proxy"
+-	"github.com/cloudnativelabs/kube-router/v2/pkg/controllers/routing"
+ 	"github.com/cloudnativelabs/kube-router/v2/pkg/healthcheck"
+-	"github.com/cloudnativelabs/kube-router/v2/pkg/k8s/indexers"
+ 	"github.com/cloudnativelabs/kube-router/v2/pkg/metrics"
+ 	"github.com/cloudnativelabs/kube-router/v2/pkg/options"
+ 	"github.com/cloudnativelabs/kube-router/v2/pkg/svcip"
+@@ -46,18 +43,12 @@
+ // Each controller declares its own narrow interface over this (routing.Informers, proxy.Informers, and so on)
+ // and therefore only ever sees the informers it actually watches.
+ type sharedInformers struct {
+-	services        cache.SharedIndexInformer
+-	endpointSlices  cache.SharedIndexInformer
+ 	pods            cache.SharedIndexInformer
+-	nodes           cache.SharedIndexInformer
+ 	namespaces      cache.SharedIndexInformer
+ 	networkPolicies cache.SharedIndexInformer
+ }
+ 
+-func (s *sharedInformers) Services() cache.SharedIndexInformer        { return s.services }
+-func (s *sharedInformers) EndpointSlices() cache.SharedIndexInformer  { return s.endpointSlices }
+ func (s *sharedInformers) Pods() cache.SharedIndexInformer            { return s.pods }
+-func (s *sharedInformers) Nodes() cache.SharedIndexInformer           { return s.nodes }
+ func (s *sharedInformers) Namespaces() cache.SharedIndexInformer      { return s.namespaces }
+ func (s *sharedInformers) NetworkPolicies() cache.SharedIndexInformer { return s.networkPolicies }
+ 
+@@ -104,7 +95,7 @@
+ 	return &KubeRouter{Client: clientset, Config: config}, nil
+ }
+ 
+-// CleanupConfigAndExit performs Cleanup on all three controllers
++// CleanupConfigAndExit cleans the network policy controller's rules.
+ func CleanupConfigAndExit(config *options.KubeRouterConfig) {
+ 	if config != nil && config.UseNftablesForNetpol {
+ 		npc := netpol.NetworkPolicyControllerNftables{NetworkPolicyControllerBase: &netpol.NetworkPolicyControllerBase{}}
+@@ -113,12 +104,6 @@
+ 		npc := netpol.NetworkPolicyControllerIptables{NetworkPolicyControllerBase: &netpol.NetworkPolicyControllerBase{}}
+ 		npc.Cleanup()
+ 	}
+-
+-	nsc := proxy.NetworkServicesController{}
+-	nsc.Cleanup()
+-
+-	nrc := routing.NetworkRoutingController{}
+-	nrc.Cleanup()
+ }
+ 
+ // Run starts the controllers and waits forever till we get SIGINT or SIGTERM
+@@ -127,9 +112,8 @@
+ 	var ipsetMutex sync.Mutex
+ 	var wg sync.WaitGroup
+ 
+-	if !kr.Config.RunFirewall && !kr.Config.RunServiceProxy && !kr.Config.RunRouter {
+-		klog.Info("Router, Firewall or Service proxy functionality must be specified. Exiting!")
+-		os.Exit(0)
++	if !kr.Config.RunFirewall || kr.Config.RunRouter || kr.Config.RunServiceProxy || kr.Config.RunLoadBalancer || kr.Config.EnableCNI {
++		return errors.New("vk8s kube-router supports only the network policy controller")
+ 	}
+ 
+ 	healthChan := make(chan *healthcheck.ControllerHeartbeat, healthControllerChannelLength)
+@@ -154,22 +138,11 @@
+ 	// Setup factory and informers
+ 	informerFactory := informers.NewSharedInformerFactory(kr.Client, 0)
+ 	krInformers := &sharedInformers{
+-		services:        informerFactory.Core().V1().Services().Informer(),
+-		endpointSlices:  informerFactory.Discovery().V1().EndpointSlices().Informer(),
+ 		pods:            informerFactory.Core().V1().Pods().Informer(),
+-		nodes:           informerFactory.Core().V1().Nodes().Informer(),
+ 		namespaces:      informerFactory.Core().V1().Namespaces().Informer(),
+ 		networkPolicies: informerFactory.Networking().V1().NetworkPolicies().Informer(),
+ 	}
+ 
+-	// Add custom indexers
+-	err = krInformers.EndpointSlices().AddIndexers(map[string]cache.IndexFunc{
+-		indexers.ServiceNameIndex: indexers.ServiceNameIndexFunc,
+-	})
+-	if err != nil {
+-		return fmt.Errorf("failed to add indexers to endpoint slice informer: %w", err)
+-	}
+-
+ 	informerFactory.Start(stopCh)
+ 
+ 	err = kr.CacheSyncOrTimeout(informerFactory, stopCh)
+@@ -234,43 +207,6 @@
+ 		return fmt.Errorf("failed to create service IP validator: %w", err)
+ 	}
+ 	ipValidator.LogStatus()
+-
+-	if kr.Config.RunRouter {
+-		nrc, err := routing.NewNetworkRoutingController(kr.Client, kr.Config,
+-			krInformers, &ipsetMutex, ipValidator)
+-		if err != nil {
+-			return fmt.Errorf("failed to create network routing controller: %w", err)
+-		}
+-
+-		wg.Add(1)
+-		go nrc.Run(healthChan, stopCh, &wg)
+-
+-		// wait for the pod networking related firewall rules to be setup before network policies
+-		if kr.Config.RunFirewall {
+-			nrc.CNIFirewallSetup.L.Lock()
+-			nrc.CNIFirewallSetup.Wait()
+-			nrc.CNIFirewallSetup.L.Unlock()
+-		}
+-	}
+-
+-	if kr.Config.RunServiceProxy {
+-		nsc, err := proxy.NewNetworkServicesController(kr.Client, kr.Config,
+-			krInformers, &ipsetMutex, ipValidator)
+-		if err != nil {
+-			return fmt.Errorf("failed to create network services controller: %w", err)
+-		}
+-
+-		wg.Add(1)
+-		go nsc.Run(healthChan, stopCh, &wg)
+-
+-		// wait for the proxy firewall rules to be setup before network policies
+-		if kr.Config.RunFirewall {
+-			nsc.ProxyFirewallSetup.L.Lock()
+-			nsc.ProxyFirewallSetup.Wait()
+-			nsc.ProxyFirewallSetup.L.Unlock()
+-		}
+-	}
+-
+ 	if kr.Config.RunFirewall {
+ 		var iptablesCmdHandlers map[v1core.IPFamily]utils.IPTablesHandler
+ 		var ipSetHandlers map[v1core.IPFamily]utils.IPSetHandler
+@@ -298,17 +234,6 @@
+ 		go npc.Run(healthChan, stopCh, &wg)
+ 	}
+ 
+-	if kr.Config.RunLoadBalancer {
+-		klog.V(0).Info("running load balancer allocator controller")
+-		lbc, err := lballoc.NewLoadBalancerController(kr.Client, kr.Config, krInformers, ipValidator)
+-		if err != nil {
+-			return fmt.Errorf("failed to create load balancer allocator: %w", err)
+-		}
+-
+-		wg.Add(1)
+-		go lbc.Run(healthChan, stopCh, &wg)
+-	}
+-
+ 	// Handle SIGINT and SIGTERM
+ 	ch := make(chan os.Signal, 1)
+ 	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)

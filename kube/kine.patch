@@ -1,0 +1,347 @@
+--- a/pkg/broadcaster/broadcaster.go
++++ b/pkg/broadcaster/broadcaster.go
+@@ -12,10 +12,16 @@
+ type Broadcaster struct {
+ 	sync.Mutex
+ 	running bool
+-	subs    map[chan server.Events]struct{}
++	subs map[chan server.Events]eventFilter
+ }
+ 
+ func (b *Broadcaster) Subscribe(ctx context.Context, connect ConnectFunc) (<-chan server.Events, error) {
++	return b.SubscribeFiltered(ctx, connect, nil)
++}
++
++type eventFilter func(server.Events) (server.Events, bool)
++
++func (b *Broadcaster) SubscribeFiltered(ctx context.Context, connect ConnectFunc, filter eventFilter) (<-chan server.Events, error) {
+ 	b.Lock()
+ 	defer b.Unlock()
+ 
+@@ -25,15 +31,12 @@
+ 		}
+ 	}
+ 
+-	sub := make(chan server.Events, 100)
+-	if b.subs == nil {
+-		b.subs = map[chan server.Events]struct{}{}
+-	}
+-	b.subs[sub] = struct{}{}
+-	go func() {
+-		<-ctx.Done()
+-		b.unsub(sub, true)
+-	}()
++	capacity := 100
++	if filter != nil { capacity = 201 }
++	sub := make(chan server.Events, capacity)
++	if b.subs == nil { b.subs = make(map[chan server.Events]eventFilter) }
++	b.subs[sub] = filter
++	context.AfterFunc(ctx, func() { b.unsub(sub, true) })
+ 
+ 	return sub, nil
+ }
+@@ -65,9 +68,15 @@
+ func (b *Broadcaster) stream(input chan server.Events) {
+ 	for item := range input {
+ 		b.Lock()
+-		for sub := range b.subs {
++		for sub, filter := range b.subs {
++			batch := item
++			if filter != nil {
++				var ok bool
++				batch, ok = filter(item)
++				if !ok { continue }
++			}
+ 			select {
+-			case sub <- item:
++			case sub <- batch:
+ 			default:
+ 				// Slow consumer, drop
+ 				go b.unsub(sub, true)
+--- a/pkg/drivers/generic/generic.go
++++ b/pkg/drivers/generic/generic.go
+@@ -78,7 +78,10 @@
+ 
+ type Generic struct {
+ 	sync.Mutex
+-
++	SQLitePointQueries map[string]string
++	SQLiteReads map[string]*sql.Stmt
++	SQLitePoll string
++	SQLitePollLimit int64
+ 	LockWrites              bool
+ 	LastInsertID            bool
+ 	DB                      *sql.DB
+@@ -124,16 +127,14 @@
+ }
+ 
+ func (d *Generic) Migrate(ctx context.Context) {
+-	var (
+-		count     = 0
+-		countKV   = d.queryRow(ctx, "SELECT COUNT(*) FROM key_value")
+-		countKine = d.queryRow(ctx, "SELECT COUNT(*) FROM kine")
+-	)
++	var count int
++	countKV := d.queryRow(ctx, "SELECT COUNT(*) FROM key_value")
+ 
+ 	if err := countKV.Scan(&count); err != nil || count == 0 {
+ 		return
+ 	}
+ 
++	countKine := d.queryRow(ctx, "SELECT COUNT(*) FROM kine")
+ 	if err := countKine.Scan(&count); err != nil || count != 0 {
+ 		return
+ 	}
+@@ -265,6 +266,7 @@
+ 	defer func() {
+ 		metrics.ObserveSQL(startTime, d.ErrCode(err), util.Stripped(sql), args)
+ 	}()
++	if stmt := d.SQLiteReads[sql]; stmt != nil { return stmt.QueryContext(ctx, args...) }
+ 	return d.DB.QueryContext(ctx, sql, args...)
+ }
+ 
+@@ -338,6 +340,13 @@
+ 	return err
+ }
+ 
++func (d *Generic) pointQuery(query, prefix string) string {
++	if strings.HasPrefix(prefix, "/") && !strings.ContainsAny(prefix, "%_") {
++		if point, ok := d.SQLitePointQueries[query]; ok { return point }
++	}
++	return query
++}
++
+ func (d *Generic) ListCurrent(ctx context.Context, prefix, startKey string, limit int64, includeDeleted, keysOnly bool) (*sql.Rows, error) {
+ 	var sql string
+ 	if keysOnly {
+@@ -345,6 +354,7 @@
+ 	} else {
+ 		sql = d.GetCurrentValSQL
+ 	}
++	sql = d.pointQuery(sql, prefix)
+ 	if limit > 0 {
+ 		sql = fmt.Sprintf("%s LIMIT %d", sql, limit)
+ 	}
+@@ -359,6 +369,7 @@
+ 		} else {
+ 			sql = d.ListRevisionStartValSQL
+ 		}
++		sql = d.pointQuery(sql, prefix)
+ 		if limit > 0 {
+ 			sql = fmt.Sprintf("%s LIMIT %d", sql, limit)
+ 		}
+@@ -370,6 +381,7 @@
+ 	} else {
+ 		sql = d.GetRevisionAfterValSQL
+ 	}
++	sql = d.pointQuery(sql, prefix)
+ 	if limit > 0 {
+ 		sql = fmt.Sprintf("%s LIMIT %d", sql, limit)
+ 	}
+@@ -409,6 +421,7 @@
+ }
+ 
+ func (d *Generic) After(ctx context.Context, prefix string, rev, limit int64) (*sql.Rows, error) {
++	if prefix == "%" && limit == d.SQLitePollLimit && d.SQLitePoll != "" { return d.query(ctx, d.SQLitePoll, rev) }
+ 	sql := d.AfterOldValSQL
+ 	if limit > 0 {
+ 		sql = fmt.Sprintf("%s LIMIT %d", sql, limit)
+--- a/pkg/drivers/sqlite/sqlite.go
++++ b/pkg/drivers/sqlite/sqlite.go
+@@ -35,12 +35,10 @@
+ 				value BLOB,
+ 				old_value BLOB
+ 			)`,
+-		`CREATE INDEX IF NOT EXISTS kine_name_index ON kine (name)`,
+-		`CREATE INDEX IF NOT EXISTS kine_name_id_index ON kine (name,id)`,
+-		`CREATE INDEX IF NOT EXISTS kine_id_deleted_index ON kine (id,deleted)`,
+-		`CREATE INDEX IF NOT EXISTS kine_prev_revision_index ON kine (prev_revision)`,
++		`CREATE INDEX IF NOT EXISTS vk8s_name_like ON kine (name COLLATE NOCASE)`,
++		`CREATE INDEX IF NOT EXISTS kine_id_deleted_index ON kine(id) WHERE deleted != 0`,
+ 		`CREATE UNIQUE INDEX IF NOT EXISTS kine_name_prev_revision_uindex ON kine (name, prev_revision)`,
+-		`CREATE INDEX IF NOT EXISTS kine_id_compact_rev_key_with_prev_revision_index ON kine(id, name, prev_revision) WHERE name != 'compact_rev_key' AND prev_revision != 0`,
++		`CREATE INDEX IF NOT EXISTS kine_id_compact_rev_key_with_prev_revision_index ON kine(id, prev_revision) WHERE name != 'compact_rev_key' AND prev_revision != 0`,
+ 	}
+ )
+ 
+@@ -142,7 +140,22 @@
+ 	if err := setup(dialect.DB, noCompactCheckpoint, noAutoCheckpoint, noStartupVacuum); err != nil {
+ 		return nil, nil, fmt.Errorf("setup db: %w", err)
+ 	}
+-
++	dialect.SQLitePointQueries = make(map[string]string, 6)
++	for _, query := range []string{dialect.GetCurrentSQL, dialect.GetCurrentValSQL,
++		dialect.ListRevisionStartSQL, dialect.ListRevisionStartValSQL,
++		dialect.GetRevisionAfterSQL, dialect.GetRevisionAfterValSQL} {
++		dialect.SQLitePointQueries[query] = strings.Replace(query, "GROUP BY mkv.name", "GROUP BY +mkv.name", 1)
++	}
++	point := dialect.SQLitePointQueries[dialect.GetCurrentValSQL]
++	poll := strings.Replace(dialect.AfterOldValSQL, "LIKE ?", "LIKE '%'", 1)
++	if cfg.PollBatchSize > 0 { poll += fmt.Sprintf(" LIMIT %d", cfg.PollBatchSize) }
++	dialect.SQLitePoll, dialect.SQLitePollLimit = poll, cfg.PollBatchSize
++	dialect.SQLiteReads = make(map[string]*sql.Stmt, 3)
++	for _, query := range []string{point, point + " LIMIT 1", poll} {
++		if stmt, err := dialect.DB.PrepareContext(ctx, query); err == nil {
++			dialect.SQLiteReads[query] = stmt
++		}
++	}
+ 	dialect.Migrate(context.Background())
+ 	return logstructured.New(sqllog.New(dialect, cfg.CompactInterval, cfg.CompactIntervalJitter, cfg.CompactTimeout, cfg.CompactMinRetain, cfg.CompactBatchSize, cfg.PollBatchSize)), dialect, nil
+ }
+--- a/pkg/endpoint/init.go
++++ b/pkg/endpoint/init.go
+@@ -1,13 +1,3 @@
+ package endpoint
+ 
+-import (
+-	// Import all the default drivers
+-	_ "github.com/k3s-io/kine/pkg/drivers/mysql"
+-	_ "github.com/k3s-io/kine/pkg/drivers/nats"
+-	_ "github.com/k3s-io/kine/pkg/drivers/pgsql"
+-	_ "github.com/k3s-io/kine/pkg/drivers/remote"
+-	_ "github.com/k3s-io/kine/pkg/drivers/sqlite"
+-
+-	// Import the identity providers
+-	_ "github.com/k3s-io/kine/pkg/identity/aws"
+-)
++import _ "github.com/k3s-io/kine/pkg/drivers/sqlite"
+--- a/pkg/logstructured/logstructured.go
++++ b/pkg/logstructured/logstructured.go
+@@ -68,6 +68,11 @@
+ 	}()
+ 
+ 	rev, event, err := l.get(ctx, key, rangeEnd, limit, revision, false, keysOnly)
++	if err == nil && event == nil && revision == 0 {
++		if rev, err = l.log.CurrentRevision(ctx); err == nil {
++			_, event, err = l.get(ctx, key, rangeEnd, limit, rev, false, keysOnly)
++		}
++	}
+ 	if event == nil {
+ 		return rev, nil, err
+ 	}
+@@ -199,8 +204,8 @@
+ 		if err != nil {
+ 			return rev, nil, err
+ 		}
+-		if rrev, rkvs, rerr := l.List(ctx, prefix, startKey, limit, rev, keysOnly); rerr == nil {
+-			return rrev, rkvs, rerr
++		if _, rkvs, rerr := l.List(ctx, prefix, startKey, limit, rev, keysOnly); rerr == nil {
++			return rev, rkvs, rerr
+ 		}
+ 	}
+ 
+--- a/pkg/logstructured/sqllog/sql.go
++++ b/pkg/logstructured/sqllog/sql.go
+@@ -416,29 +416,16 @@
+ }
+ 
+ func (s *SQLLog) Watch(ctx context.Context, prefix string) <-chan server.Events {
+-	res := make(chan server.Events, 100)
+-	values, err := s.broadcaster.Subscribe(ctx, s.startWatch)
+-	if err != nil {
+-		return nil
+-	}
+-
+ 	checkPrefix := strings.HasSuffix(prefix, "/")
+-
+-	go func() {
+-		defer close(res)
+-		for i := range values {
+-			events, ok := filter(i, checkPrefix, prefix)
+-			if ok {
+-				res <- events
+-			}
+-		}
+-	}()
+-
+-	return res
++	values, err := s.broadcaster.SubscribeFiltered(ctx, s.startWatch, func(batch server.Events) (server.Events, bool) {
++		return filter(batch, checkPrefix, prefix)
++	})
++	if err != nil { return nil }
++	return values
+ }
+ 
+ func filter(eventList server.Events, checkPrefix bool, prefix string) (server.Events, bool) {
+-	filteredEventList := make(server.Events, 0, len(eventList))
++	var filteredEventList server.Events
+ 
+ 	for _, event := range eventList {
+ 		if (checkPrefix && strings.HasPrefix(event.KV.Key, prefix)) || event.KV.Key == prefix {
+@@ -641,7 +628,8 @@
+ 	if err != nil {
+ 		return 0, err
+ 	}
+-	s.currentRev.Store(rev)
++	for old := s.currentRev.Load(); old < rev && !s.currentRev.CompareAndSwap(old, rev); old = s.currentRev.Load() {
++	}
+ 	select {
+ 	case s.notify <- rev:
+ 	default:
+--- a/pkg/server/watch.go
++++ b/pkg/server/watch.go
+@@ -47,8 +47,9 @@
+ 
+ 	logrus.Tracef("WATCH SERVER CREATE server=%d", w.id)
+ 
+-	go util.UntilWithContext(ws.Context(), s.getProgressReportInterval(), w.ProgressIfSynced, false)
+-	go util.UntilWithContext(ws.Context(), progressResponsePeriod, w.ProgressAll, false)
++	// vk8s starts Kine progress timers on first use.
++	periodic := sync.OnceFunc(func() { go util.UntilWithContext(ws.Context(), s.getProgressReportInterval(), w.ProgressIfSynced, false) })
++	broadcast := sync.OnceFunc(func() { go util.UntilWithContext(ws.Context(), progressResponsePeriod, w.ProgressAll, false) })
+ 
+ 	for {
+ 		msg, err := ws.Recv()
+@@ -57,6 +58,7 @@
+ 		}
+ 
+ 		if cr := msg.GetCreateRequest(); cr != nil {
++			if cr.ProgressNotify { periodic() }
+ 			w.Create(ws.Context(), cr)
+ 		}
+ 		if cr := msg.GetCancelRequest(); cr != nil {
+@@ -64,6 +66,7 @@
+ 			w.Cancel(cr.WatchId, 0, 0, nil)
+ 		}
+ 		if pr := msg.GetProgressRequest(); pr != nil {
++			broadcast()
+ 			w.Progress(ws.Context())
+ 		}
+ 	}
+--- a/pkg/server/server.go
++++ b/pkg/server/server.go
+@@ -11,6 +11,12 @@
+ )
+ 
+ type KVServerBridge struct {
++	etcdserverpb.UnimplementedKVServer
++	etcdserverpb.UnimplementedLeaseServer
++	etcdserverpb.UnimplementedWatchServer
++	etcdserverpb.UnimplementedClusterServer
++	etcdserverpb.UnimplementedMaintenanceServer
++
+ 	emulatedETCDVersion string
+ 	limited             *LimitedServer
+ }
+--- a/pkg/server/watch.go
++++ b/pkg/server/watch.go
+@@ -213,7 +213,7 @@
+ 				for i, event := range wr.Events {
+ 					keys[i] = string(event.Kv.Key)
+ 				}
+-				logrus.Tracef("WATCH SEND server=%d, id=%d, key=%s, revision=%d, events=%d, size=%d, reads=%d, keys=%s", w.id, id, key, revision, len(wr.Events), wr.Size(), reads, keys)
++				logrus.Tracef("WATCH SEND server=%d, id=%d, key=%s, revision=%d, events=%d, reads=%d, keys=%s", w.id, id, key, revision, len(wr.Events), reads, keys)
+ 			}
+ 			if err := w.server.Send(wr); err != nil {
+ 				w.Cancel(id, 0, 0, err)
+--- a/pkg/endpoint/endpoint.go
++++ b/pkg/endpoint/endpoint.go
+@@ -295,7 +295,7 @@
+ 	start := time.Now()
+ 	defer func() {
+ 		if wr, ok := m.(*etcdserverpb.WatchResponse); ok {
+-			logrus.Tracef("STREAM STATS WATCH SEND DONE id=%d, revision=%d, events=%d, size=%d, reason=%q, time=%s", wr.WatchId, wr.Header.Revision, len(wr.Events), wr.Size(), wr.CancelReason, time.Since(start).Truncate(time.Microsecond))
++			logrus.Tracef("STREAM STATS WATCH SEND DONE id=%d, revision=%d, events=%d, reason=%q, time=%s", wr.WatchId, wr.Header.Revision, len(wr.Events), wr.CancelReason, time.Since(start).Truncate(time.Microsecond))
+ 			return
+ 		}
+ 		if p, ok := m.(proto.Message); ok {

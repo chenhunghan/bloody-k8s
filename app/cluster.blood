@@ -25,6 +25,7 @@ pub struct Settings {
     pub cpus: u64 = 2
     pub memory: u64 = 2048
     pub nodes: u64 = 1
+    pub kubernetes: str = plan.FIRST_VERSION
     /// More forwards from the host's loopback, as "HOST:GUEST".
     pub publish: Vec<str> = []
 }
@@ -103,15 +104,25 @@ fn programs() -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoErr
     std.path.parent(path) ?? "."
 }
 
+/// The file beside this program with the programs of the cluster's nodes.
+fn image(s: Settings) -> str { "kubernetes-${s.kubernetes}.img" }
+
+/// Checks that the parts of a cluster that a build makes are there.
+fn check_built(s: Settings, bin: str) needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    for (file, script) in [("kernel", "kernel.sh"), (image(s), "kube.sh ${s.kubernetes}")] {
+        if !std.sys.Fs.exists("$bin/$file")? { fail Problem { why: "there is no $bin/$file: build it with scripts/$script" } }
+    }
+}
+
 /// The VMM's arguments for one node of the cluster in `cluster`.
 pub fn vmm_args(s: Settings, node: u64, cluster: str, assets: str, bin: str, initramfs: str) -> Vec<str> {
     let dir = node_directory(cluster, node)
-    let c = plan.Cluster { name: s.name.clone(), port: s.port, nodes: s.nodes, node }
+    let c = plan.Cluster { name: s.name.clone(), port: s.port, nodes: s.nodes, node, kubernetes: s.kubernetes.clone() }
     let args: Vec<str> = [
         "--kernel", "$bin/kernel"
         "--initrd", initramfs.clone()
         // The programs of the node, with Kubernetes as one process (kube/).
-        "--pmem", "$bin/programs.img"
+        "--pmem", "$bin/${image(s)}"
         // The guest caches the shared disk, so macOS need not.
         "--disk", "$assets/base.img:ro:nocache,$dir/data.img,$dir/mailbox.img"
         "--console-log", "$dir/console.log,max=8M,keep=1"
@@ -148,10 +159,8 @@ pub fn start(name: str) needs { Host } fails { Problem, std.sys.IoError } {
     let shared = assets(home()?)?
     let bin = programs()?
     let initrd = initramfs(shared, "$bin/bks-init")?
-    for (file, script) in [("kernel", "kernel.sh"), ("programs.img", "kube.sh")] {
-        if !std.sys.Fs.exists("$bin/$file")? { fail Problem { why: "there is no $bin/$file: build it with scripts/$script" } }
-    }
-    say("starting $name")
+    check_built(s, bin)?
+    say("starting $name with Kubernetes ${s.kubernetes}")
     launch(dir, "", "$bin/bend-vmm", vmm_args(s, 0, dir, shared, bin, initrd))?
     let (text, joins) = plan.read_joins(await_node(dir, "")?)
     if joins.len() + 1 != s.nodes { fail Problem { why: "$name did not say how ${s.nodes - 1} more nodes can join" } }
@@ -226,6 +235,7 @@ pub fn stop(name: str) needs { Host } fails { Problem, std.sys.IoError } {
 pub fn create(s: Settings) needs { Host } fails { Problem, std.sys.IoError } {
     let dir = directory(s.name)?
     if std.sys.Fs.exists(dir)? { fail Problem { why: "there is already a cluster named ${s.name}" } }
+    check_built(s, programs()?)?
     let root = home()?
     if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root, 0o700)? }
     let shared = assets(root)?
@@ -249,7 +259,7 @@ pub fn delete(name: str) needs { Host } fails { Problem, std.sys.IoError } {
 test "the VMM is told everything the cluster needs" {
     let args = vmm_args(Settings { name: "dev", port: 17443, publish: ["8080:30080"] }, 0, "/c", "/a", "/n", "/i")
     assert args.contains("127.0.0.1:17443:6443,127.0.0.1:8080:30080")
-    assert args.contains("console=ttyAMA0 quiet panic=5 transparent_hugepage=madvise workqueue.power_efficient=1 dhash_entries=32768 ihash_entries=16384 thash_entries=4096 bk.name=dev bk.port=17443")
+    assert args.contains("console=ttyAMA0 quiet panic=5 transparent_hugepage=madvise workqueue.power_efficient=1 dhash_entries=32768 ihash_entries=16384 thash_entries=4096 bk.name=dev bk.port=17443 bk.kubernetes=v1.36.6")
     assert args.len() % 2 == 0
 }
 

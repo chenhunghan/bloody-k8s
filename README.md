@@ -67,7 +67,7 @@ Measured on 29 December 2026 on an M5 Pro with 48 GB, one cluster at a time, by
 
 ## What you get
 
-Kubernetes v1.36.6 with containerd, DNS, Services and NetworkPolicies. CSI drivers can
+Kubernetes v1.38.0 with containerd, DNS, Services and NetworkPolicies. CSI drivers can
 be installed. There is no load balancer, no storage class, no ingress controller and no
 metrics server until you add one.
 
@@ -76,6 +76,9 @@ metrics server until you add one.
 - `--publish 8080:30080` makes a NodePort reachable at 127.0.0.1:8080.
 - `--cpus` and `--memory` size the VM: 2 and 2048 MiB if you don't say. That is a limit,
   not what it takes.
+- `--kubernetes v1.36.6` picks the version: v1.38.0, the default, or v1.36.6. Clusters
+  of both can run side by side. A cluster keeps the version it was made with; to move
+  to another, make a new one.
 - `--nodes 3` makes a cluster of three VMs of that size, for what needs several nodes.
   The control plane stays in the first.
 
@@ -96,19 +99,21 @@ scripts/conformance.sh conf serial
 
 There is no download yet. It needs macOS 15 or later on Apple Silicon, and:
 
-- Blood 0.0.25 (in `~/.blood/bin`)
+- Blood 0.0.26 (in `~/.blood/bin`)
 - `brew install llvm lld squashfs erofs-utils`
 - [Bend](https://bend-lang.com) 2.0.40, for the VMM
 
 ```sh
 scripts/kernel.sh             # once: the guest's Linux, out/kernel
-scripts/kube.sh               # once: Kubernetes as one process, out/programs.img
+scripts/kube.sh               # once: the newest Kubernetes as one process
+scripts/kube.sh v1.36.6       # only if you want clusters of this version too
 scripts/build.sh              # makes out/bks and the two programs beside it
-scripts/test.sh               # every check, then a real cluster; about a minute and a half
+scripts/test.sh               # every check, then real clusters of each version you built
 ```
 
-`out/bks` finds `bend-vmm`, `bks-init`, `kernel` and `programs.img` in its own
-directory: keep the five together, and link to `bks` from your `PATH`.
+`out/bks` finds `bend-vmm`, `bks-init`, `kernel` and a `kubernetes-VERSION.img` for
+each version in its own directory: keep them together, and link to `bks` from your
+`PATH`.
 
 `scripts/kernel.sh` and `scripts/kube.sh` build in a pod, which keeps macOS from
 seeing 100,000 source files. Each takes about five minutes the first time and

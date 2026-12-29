@@ -11,5 +11,9 @@ parts of Alpine Linux and Mozilla's CA certificates, each unchanged or packed
 as that project describes and under its own license. Its
 THIRD_PARTY_LICENSES.md lists each with its version, license and source.
 
+The changes to Kubernetes, kine and kube-router in kube/ (the *.patch files, for
+sources that scripts/kube.sh downloads) follow bend-vk8s too. Those projects are
+under the Apache License 2.0, kine from its fork by Loft Labs.
+
 The VM runs on bend-vmm (https://github.com/chenhunghan/bend-vmm, MIT), a
 separate program that scripts/setup.sh builds.
