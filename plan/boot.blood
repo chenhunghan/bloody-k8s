@@ -137,10 +137,13 @@ fn node_files() -> Vec<Step> {
         write("/run/firewall-closed", firewall_closed())
         write("/run/firewall-open", firewall_open())
         shell("""
-            mkdir -p /opt/cni/bin $DATA/log $DATA/kubelet $NAMES
+            mkdir -p /opt/cni/bin $DATA/log $DATA/kubelet $KUBELET $NAMES
             cp /proc/1/exe $NAMES/server
             cp -a $BIN/cni/bin/* /opt/cni/bin/
             rm -rf $DATA/kubelet/* $DATA/kine.sock
+            mount --bind $DATA/kubelet $KUBELET
+            # What a storage driver mounts in its container, the node sees.
+            mount --make-rshared /
             rm -rf /var/log
             ln -s $DATA/log /var/log
             ln -s $BIN/kubelet /run/kube-one

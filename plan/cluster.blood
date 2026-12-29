@@ -18,6 +18,9 @@ pub const NODE_POD_CIDR: str = "10.244.0.0/24"
 /// The data disk: everything that outlives a restart.
 pub const DATA: str = "/var/lib/blood-k8s"
 pub const PKI: str = "/var/lib/blood-k8s/pki"
+/// The kubelet's directory, on the data disk. Storage drivers have this path
+/// built in.
+pub const KUBELET: str = "/var/lib/kubelet"
 /// Kubernetes' programs, an overlay of the read-only asset disks.
 pub const BIN: str = "/opt/k8s"
 pub const CONTAINERD_SOCK: str = "/run/containerd/containerd.sock"

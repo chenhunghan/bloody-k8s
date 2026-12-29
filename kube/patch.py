@@ -3,9 +3,9 @@
 
 usage: patch.py TREE MAIN_GO
 
-Three things assume one command per process: the signal handler panics when it
-is set up twice, logging refuses a second configuration, and the program picks
-its command by name.
+Four things assume one command per process: the signal handler panics when it
+is set up twice, logging refuses a second configuration, the program picks its
+command by name, and the CSI volume plugin has one node name for all of it.
 
 One change to kine isn't about that: see below.
 """
@@ -40,6 +40,14 @@ replace(logs,
 replace(main, "func main(){\n",
         'func main(){\nif filepath.Base(os.Args[0]) == "kube-one" && len(os.Args) == 2 {\n'
         "\tif err := one(os.Args[1]); err != nil { fmt.Fprintln(os.Stderr, err); os.Exit(1) }\n\treturn\n}\n")
+# The CSI volume plugin keeps the node's name and its handler of new drivers for
+# the whole process. The controller manager has the plugin too, but no node:
+# after it, the kubelet could neither become ready nor register a driver.
+replace(tree / "pkg/volume/csi/csi_plugin.go",
+        "\tnim = nodeinfomanager.NewNodeInfoManager(host.GetNodeName(), host, migratedPlugins)\n\tPluginHandler.csiPlugin = p\n",
+        "\tif _, ok := host.(volume.KubeletVolumeHost); ok {\n"
+        "\t\tnim = nodeinfomanager.NewNodeInfoManager(host.GetNodeName(), host, migratedPlugins)\n"
+        "\t\tPluginHandler.csiPlugin = p\n\t}\n")
 # kine answers a read that finds nothing with the revision of a moment later. A
 # watch from there never tells of a key made in between. Read again at that very
 # revision, and answer with it.

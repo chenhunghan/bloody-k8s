@@ -92,7 +92,7 @@ pub fn kubelet_flags(c: Cluster) -> Vec<str> {
     [
         "--config=/etc/kubernetes/kubelet.yaml"
         "--kubeconfig=$PKI/kubelet.conf"
-        "--root-dir=$DATA/kubelet"
+        "--root-dir=$KUBELET"
         "--hostname-override=${c.name}"
         "--node-ip=$NODE_IP"
         "--housekeeping-interval=30s"
