@@ -31,7 +31,7 @@ const GRACE: u64 = 2 * SECOND
 
 fn say(text: str) needs { std.sys.Stdio, std.sys.Clock } {
     let ms = std.sys.Clock.now() / 1_000_000
-    std.sys.Stdio.eprintln("blood-k8s: ${ms / 1000}.${ms % 1000 / 100} $text")
+    std.sys.Stdio.eprintln("bloody-k8s: ${ms / 1000}.${ms % 1000 / 100} $text")
 }
 
 fn environment(memory: str) -> Vec<str> {

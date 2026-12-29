@@ -30,9 +30,9 @@ pub struct Settings {
 }
 
 fn home() -> str needs { std.sys.Env } fails { Problem } {
-    if std.sys.Env.var_non_empty("BLOOD_K8S_HOME") is .Some(dir) { return dir.clone() }
+    if std.sys.Env.var_non_empty("BKS_HOME") is .Some(dir) { return dir.clone() }
     let .Some(user) = std.sys.Env.var_non_empty("HOME") else { fail Problem { why: "HOME is not set" } }
-    "$user/.blood-k8s"
+    "$user/.bloody-k8s"
 }
 
 fn directory(name: str) -> str needs { std.sys.Env } fails { Problem } {
@@ -147,7 +147,7 @@ pub fn start(name: str) needs { Host } fails { Problem, std.sys.IoError } {
     let began = std.sys.Clock.now()
     let shared = assets(home()?)?
     let bin = programs()?
-    let initrd = initramfs(shared, "$bin/blood-k8s-init")?
+    let initrd = initramfs(shared, "$bin/bks-init")?
     for (file, script) in [("kernel", "kernel.sh"), ("programs.img", "kube.sh")] {
         if !std.sys.Fs.exists("$bin/$file")? { fail Problem { why: "there is no $bin/$file: build it with scripts/$script" } }
     }

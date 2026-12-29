@@ -32,7 +32,7 @@ spec:
   terminationGracePeriodSeconds: 0
   containers:
   - {name: c, image: busybox:1.37, command: [sleep, "36000"], volumeMounts: [{name: data, mountPath: /data}]}
-  volumes: [{name: data, hostPath: {path: /var/lib/blood-k8s/volumes/client, type: DirectoryOrCreate}}]
+  volumes: [{name: data, hostPath: {path: /var/lib/bloody-k8s/volumes/client, type: DirectoryOrCreate}}]
 ---
 apiVersion: v1
 kind: Pod

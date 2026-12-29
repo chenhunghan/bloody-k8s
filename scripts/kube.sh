@@ -3,17 +3,16 @@
 # process of kube/one.go. The rest (containerd, runc, the CNI plugins) comes from
 # a bend-vk8s release. The first build takes about four minutes, one after a
 # change to kube/ takes seconds.
-# Needs Bend and a checkout of bend-vk8s ($BEND_VK8S, or ~/bend-vk8s), whose
-# host/multicall.bend prepares the source, and brew install squashfs erofs-utils.
+# Needs Bend, for bend-vk8s's program that prepares the source, and brew install squashfs erofs-utils.
 set -eu
 cd "$(dirname "$0")/.."
 . scripts/pod.sh builder golang:1.26-bookworm
-commit=29613e0
+commit=29613e096dd5102acae82438c162d48d35394686
 release=https://github.com/chenhunghan/bend-vk8s/releases/download/v1.36.6-b10d09b0
 node=7b3bb26f26867b221ac3b849fe7b004405449940fc7d6cc16f75824a3018677e
 
 mkdir "$work/in" "$work/repo"
-git clone -q --no-checkout "${BEND_VK8S:-$HOME/bend-vk8s}" "$work/vk8s"
+git clone -q --no-checkout --filter=blob:none "${BEND_VK8S:-https://github.com/chenhunghan/bend-vk8s}" "$work/vk8s"
 git -C "$work/vk8s" archive -o "$work/in/repo.tar" "$commit" host scripts/guest src/guest
 tar -xf "$work/in/repo.tar" -C "$work/repo"
 (cd "$work/repo" && bend host/multicall.bend -o "$work/in/multicall.c")

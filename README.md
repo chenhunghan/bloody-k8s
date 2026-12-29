@@ -1,17 +1,17 @@
-# blood-k8s
+# bloody-k8s
 
 A small Kubernetes for your Mac: the control plane and a node in one
 microVM, written in [Blood](https://github.com/anomalyco/blood). The goal is
 the lightest Kubernetes distribution there is.
 
 ```sh
-blood-k8s create              # a cluster named dev; kubectl now points at it
+bks create              # a cluster named dev; kubectl now points at it
 kubectl get nodes
-blood-k8s stop                # and `start`; what runs in it comes back
-blood-k8s delete
+bks stop                # and `start`; what runs in it comes back
+bks delete
 ```
 
-`blood-k8s help` lists the options. `--publish 8080:30080` makes a NodePort
+`bks help` lists the options. `--publish 8080:30080` makes a NodePort
 reachable at 127.0.0.1:8080.
 
 You get Kubernetes v1.36.6 with containerd, DNS, Services and
@@ -24,27 +24,34 @@ in the first.
 
 ## How light it is
 
-One cluster of each kind on the same M5 Pro at the same time, on 28 December
-2026: two CPUs and 2 GiB each, 12 minutes empty and then 12 with one nginx pod.
+One cluster of each kind on the same M5 Pro at the same time, on 29 December
+2026: two CPUs and 2 GiB each, 8 minutes empty and then 8 with one nginx pod.
 Memory is what macOS charges to the cluster's processes at the end
-(`phys_footprint`). CPU is the share of one core over the last ten minutes.
+(`phys_footprint`). CPU is the share of one core over the last six minutes. The
+times are the medians of three.
 
-| | blood-k8s | bend-vk8s v1.36.6-b10d09b0 |
-|---|---:|---:|
-| Memory, empty | **278 MB** | 545 MB |
-| CPU, empty | **1.5%** | 2.8% |
-| Memory with nginx | **427 MB** | 609 MB |
-| CPU with nginx | **1.6%** | 2.6% |
-| Disk of an empty cluster | 10 MiB | **5 MiB** |
+| | bloody-k8s | bend-vk8s v1.36.6-b10d09b0 | less |
+|---|---:|---:|---:|
+| Memory, empty | **243 MB** | 529 MB | 54% |
+| Memory with nginx | **271 MB** | 599 MB | 55% |
+| CPU, empty | **1.5%** | 2.9% | 48% |
+| CPU with nginx | **1.3%** | 2.0% | 38% |
+| Create, until DNS is ready | **11.4 s** | 19.2 s | 41% |
+| Stop, then start until a new pod runs | **6.5 s** | 17.0 s | 62% |
+| Disk with nginx | 224 MB | **72 MB** | |
+| Memory after 15 minutes without use | as above | **about 19 MiB** | |
 
-This is one run. `scripts/idle.sh NAME 600` measures a cluster of yours.
+This is one run of the memory and CPU. `scripts/idle.sh NAME 600` measures a cluster of yours.
 
+- bend-vk8s puts a cluster that nobody uses to sleep, by default after 15 minutes, and
+  wakes it at the next request. bloody-k8s has no such thing: `stop` a cluster you
+  don't need.
 - The programs' code isn't in the memory above. macOS holds the pages in use in its
   file cache (up to 200 MB, once for all clusters) and can drop them at any time.
-  With the ones in RAM counted, the empty cluster's VMM is about 430 MB (its resident
-  size, a different measure from the table's).
-- About 120 MB of the memory with nginx is left from pulling its image: after a
-  `stop` and `start` the same cluster takes 304 MB.
+  With the ones in RAM counted, the VMM with nginx takes 410 MB, and bend-vk8s's 600 MB
+  (the resident size, a different measure from the table's).
+- bend-vk8s's memory includes some 20 MB that macOS charges twice, which a newer
+  bend-vmm, the one used here, avoids.
 - An image takes more disk here than in bend-vk8s, whose clusters share one
   image store.
 
@@ -63,16 +70,16 @@ It needs macOS 15 or later on Apple Silicon, and:
 ```sh
 scripts/kernel.sh             # once: the guest's Linux, out/kernel
 scripts/kube.sh               # once: Kubernetes as one process, out/programs.img
-scripts/build.sh              # makes out/blood-k8s and the two programs beside it
+scripts/build.sh              # makes out/bks and the two programs beside it
 scripts/test.sh               # every check, then a real cluster; about a minute
 ```
 
-`out/blood-k8s` finds `bend-vmm`, `blood-k8s-init`, `kernel` and `programs.img`
+`out/bks` finds `bend-vmm`, `bks-init`, `kernel` and `programs.img`
 in its own directory: keep the five together, and link to it from your `PATH`.
 
 `scripts/kernel.sh` and `scripts/kube.sh` build in a pod, which keeps macOS from
 seeing 100,000 source files. Each takes about four minutes the first time and
-seconds after a small change. The pod is in a blood-k8s cluster, `kube-build`. For the
+seconds after a small change. The pod is in a bloody-k8s cluster, `kube-build`. For the
 very first build there is none yet: point `BUILD_KUBECONFIG` at any cluster with
 an arm64 node.
 
@@ -89,7 +96,7 @@ checks each against a SHA-256 in `app/assets.blood`.
 | `dns/` | What the DNS server answers, without side effects |
 | `kernel/` | How the guest's Linux differs from bend-vk8s's |
 | `kube/` | The program that runs Kubernetes' seven daemons in one process |
-| `app/` | The `blood-k8s` command: downloads, the VM's life, your kubeconfig |
+| `app/` | The `bks` command: downloads, the VM's life, your kubeconfig |
 
 [bend-vmm](https://github.com/chenhunghan/bend-vmm) runs the VM on
 Hypervisor.framework and gives it a network without root.
@@ -110,20 +117,16 @@ What keeps it small:
 - Memory the guest frees goes back to macOS. While the node is idle, PID 1
   also shrinks the page cache to what the node reads back. Freed disk blocks go back every ten minutes.
 
-A cluster is a directory, `~/.blood-k8s/clusters/NAME`. `blood-k8s logs`
+A cluster is a directory, `~/.bloody-k8s/clusters/NAME`. `bks logs`
 prints the VM's console. A daemon's log is at
 `kubectl get --raw /api/v1/nodes/NAME/proxy/logs/kubernetes.log`.
 
 ## Conformance
 
-On 28 December 2026 blood-k8s passed 465 of the 467 conformance tests of Kubernetes
-v1.36.6, on a cluster with 8 CPUs and 10 GiB. The other two need a second node:
-
-- `Conformance Tests should have at least two untainted nodes`
-- `Daemon set [Serial] should rollback without unnecessary restarts`
+@@CONF@@
 
 This is not a certification. `scripts/conformance.sh NAME parallel`, then `serial`,
-runs them again in about half an hour. It needs
+runs them again in about 40 minutes, on a cluster of `--nodes 2`. It needs
 [sonobuoy](https://github.com/vmware-tanzu/sonobuoy).
 
 ## Know before you use it

@@ -1,7 +1,7 @@
 /// Keeps the user's kubeconfig in step, through their own kubectl.
 namespace app
 
-fn context(name: str) -> str { "blood-k8s-$name" }
+fn context(name: str) -> str { "bks-$name" }
 
 /// The kubeconfig that kubectl writes to.
 fn user_kubeconfig() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
@@ -18,7 +18,7 @@ fn add_context(name: str, switch: bool) -> bool needs { Host } fails { Problem, 
     std.sys.Fs.make_dir_all(std.path.parent(target) ?? "/")?
     // Of two entries with one name kubectl keeps the first file's.
     let merge = """
-        set -eu; umask 077; tmp="$$2.blood-k8s.$$$$"; trap 'rm -f "$$tmp"' EXIT
+        set -eu; umask 077; tmp="$$2.bks.$$$$"; trap 'rm -f "$$tmp"' EXIT
         was=$$(KUBECONFIG="$$2" kubectl config current-context 2>/dev/null || true)
         KUBECONFIG="$$1:$$2" kubectl config view --flatten > "$$tmp"
         if [ "$$3" = keep ] && [ -n "$$was" ]; then KUBECONFIG="$$tmp" kubectl config use-context "$$was" >/dev/null; fi

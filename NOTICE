@@ -1,11 +1,11 @@
-blood-k8s
+bloody-k8s
 Copyright 2026 Hung-Han (Henry) Chen
 
 Licensed under the Apache License, Version 2.0 (see LICENSE).
 
 The node's boot order, settings and memory policy follow bend-vk8s
 (https://github.com/chenhunghan/bend-vk8s, Apache-2.0), whose release also
-holds the guest assets blood-k8s downloads: the Linux kernel, BusyBox,
+holds the guest assets bloody-k8s downloads: the Linux kernel, BusyBox,
 Kubernetes, kine, containerd, runc, the CNI plugins, kube-router,
 parts of Alpine Linux and Mozilla's CA certificates, each unchanged or packed
 as that project describes and under its own license. Its

@@ -51,7 +51,7 @@ replace(tree / "pkg/volume/csi/csi_plugin.go",
 # bend-vk8s lets the API server's resources share one connection to the database,
 # but only at the path it has there. One each is 60, and 20 MB.
 replace(staging / "apiserver/pkg/storage/storagebackend/factory/etcd3.go",
-        '"unix:///var/lib/vcluster/kine.sock"', '"unix:///var/lib/blood-k8s/kine.sock"')
+        '"unix:///var/lib/vcluster/kine.sock"', '"unix:///var/lib/bloody-k8s/kine.sock"')
 # kine answers a read that finds nothing with the revision of a moment later. A
 # watch from there never tells of a key made in between. Read again at that very
 # revision, and answer with it.

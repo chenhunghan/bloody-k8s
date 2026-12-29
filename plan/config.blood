@@ -93,7 +93,7 @@ pub fn containerd_config() -> str {
 pub fn cni_config(c: Cluster) -> str {
     let pods = pods_of(c.node)
     """
-    {"cniVersion":"1.0.0","name":"blood-k8s","plugins":[
+    {"cniVersion":"1.0.0","name":"bloody-k8s","plugins":[
     {"type":"bridge","bridge":"cni0","isGateway":true,"isDefaultGateway":true,"hairpinMode":true,
     "ipam":{"type":"host-local","ranges":[[{"subnet":"$pods"}]],"routes":[{"dst":"$POD_CIDR"}]}},
     {"type":"portmap","capabilities":{"portMappings":true}}]}
@@ -149,7 +149,7 @@ pub fn manifests(c: Cluster) -> str {
     apiVersion: rbac.authorization.k8s.io/v1
     kind: ClusterRoleBinding
     metadata:
-      name: blood-k8s:apiserver-kubelet-client
+      name: bloody-k8s:apiserver-kubelet-client
     roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: system:kubelet-api-admin}
     subjects:
     - {apiGroup: rbac.authorization.k8s.io, kind: User, name: kube-apiserver-kubelet-client}
@@ -157,7 +157,7 @@ pub fn manifests(c: Cluster) -> str {
     apiVersion: rbac.authorization.k8s.io/v1
     kind: ClusterRole
     metadata:
-      name: blood-k8s:network-policy
+      name: bloody-k8s:network-policy
     rules:
     - {apiGroups: [""], resources: [pods, namespaces, nodes, services], verbs: [get, list, watch]}
     - {apiGroups: [networking.k8s.io], resources: [networkpolicies], verbs: [get, list, watch]}
@@ -166,8 +166,8 @@ pub fn manifests(c: Cluster) -> str {
     apiVersion: rbac.authorization.k8s.io/v1
     kind: ClusterRoleBinding
     metadata:
-      name: blood-k8s:network-policy
-    roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "blood-k8s:network-policy"}
+      name: bloody-k8s:network-policy
+    roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "bloody-k8s:network-policy"}
     subjects:
     - {apiGroup: rbac.authorization.k8s.io, kind: Group, name: system:nodes}
     ---

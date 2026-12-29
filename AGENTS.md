@@ -1,4 +1,4 @@
-# Working on blood-k8s
+# Working on bloody-k8s
 
 - Learn Blood from `~/.blood/toolchains/v0.0.25/share/skill/SKILL.md` first.
 - The goal is the lightest Kubernetes. Measure memory, CPU and disk with

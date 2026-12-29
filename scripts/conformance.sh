@@ -10,7 +10,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 name=$1 part=${2:-full}
 sonobuoy=${SONOBUOY:-sonobuoy}
-KUBECONFIG=$(out/blood-k8s kubeconfig "$name"); export KUBECONFIG
+KUBECONFIG=$(out/bks kubeconfig "$name"); export KUBECONFIG
 # Without a --e2e-skip, sonobuoy leaves out the disruptive tests.
 case $part in
   full) select=(--mode certified-conformance) ;;

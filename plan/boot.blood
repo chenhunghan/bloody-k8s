@@ -31,7 +31,7 @@ pub enum Step {
 }
 
 pub const BUSYBOX: str = "/bin/busybox"
-pub const ADMIN: str = "/var/lib/blood-k8s/pki/super-admin.conf"
+pub const ADMIN: str = "/var/lib/bloody-k8s/pki/super-admin.conf"
 
 fn shell(script: str) -> Step { .Run { args: [BUSYBOX, "sh", "-ec", script.clone()] } }
 
@@ -139,9 +139,9 @@ fn certificates(c: Cluster) -> Vec<Step> {
             $BIN/kubeadm init phase certs all --config $DATA/kubeadm.yaml
             $BIN/kubeadm init phase kubeconfig all --config $DATA/kubeadm.yaml --kubeconfig-dir $PKI
             $BIN/kubeadm kubeconfig user --config $DATA/kubeadm.yaml --client-name system:kube-proxy > kube-proxy.conf
-            sed -e 's#https://${node_ip(c, 0)}:6443#https://127.0.0.1:${c.port}#' -e 's#kubernetes-super-admin@${c.name}#blood-k8s-${c.name}#g' \\
-              -e 's#kubernetes-super-admin#blood-k8s-${c.name}#g' -e 's#name: ${c.name}$$#name: blood-k8s-${c.name}#' \\
-              -e 's#cluster: ${c.name}$$#cluster: blood-k8s-${c.name}#' super-admin.conf > host.conf
+            sed -e 's#https://${node_ip(c, 0)}:6443#https://127.0.0.1:${c.port}#' -e 's#kubernetes-super-admin@${c.name}#bks-${c.name}#g' \\
+              -e 's#kubernetes-super-admin#bks-${c.name}#g' -e 's#name: ${c.name}$$#name: bks-${c.name}#' \\
+              -e 's#cluster: ${c.name}$$#cluster: bks-${c.name}#' super-admin.conf > host.conf
             $joins
             sync
             touch made
@@ -156,7 +156,7 @@ fn node_files(c: Cluster) -> Vec<Step> {
         write("/etc/containerd/config.toml", containerd_config())
         write("/etc/kubernetes/kubelet.yaml", kubelet_config())
         write("/etc/kubernetes/manifests.yaml", manifests(c))
-        write("/etc/cni/net.d/10-blood-k8s.conflist", cni_config(c))
+        write("/etc/cni/net.d/10-bks.conflist", cni_config(c))
         write("/run/firewall-closed", firewall_closed(c))
         write("/run/firewall-open", firewall_open())
         shell("""
@@ -182,7 +182,7 @@ pub const TIDY: str = """
       tail -c 4194304 "$$f" > "$$f.1"
       : > "$$f"
     done
-    fstrim /var/lib/blood-k8s
+    fstrim /var/lib/bloody-k8s
     """
 
 /// The one image that every pod needs.
@@ -257,7 +257,7 @@ pub fn boot(c: Cluster) -> Vec<Step> {
         component("kubelet", kubelet_flags(c))
         component("kube-proxy", proxy_flags(c))
         component("names", names_flags())
-        .WaitRun { args: kubectl(["apply", "--server-side", "--force-conflicts", "--field-manager=blood-k8s", "-f", "/etc/kubernetes/manifests.yaml"]), seconds: 60 }
+        .WaitRun { args: kubectl(["apply", "--server-side", "--force-conflicts", "--field-manager=bloody-k8s", "-f", "/etc/kubernetes/manifests.yaml"]), seconds: 60 }
     ]
     steps.append_move(move api)
     steps.append_move(own_pods(c, ADMIN))

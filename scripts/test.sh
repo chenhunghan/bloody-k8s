@@ -10,13 +10,13 @@ scripts/build.sh
 
 # In a directory of its own, but with the downloads the user has.
 work=$(mktemp -d /tmp/bk-test.XXXXXX)
-export BLOOD_K8S_HOME=$work/state KUBECONFIG=$work/kubeconfig
-mkdir -p "$BLOOD_K8S_HOME"
-if [ -d "$HOME/.blood-k8s/assets" ]; then cp -Rc "$HOME/.blood-k8s/assets" "$BLOOD_K8S_HOME/assets"; fi
+export BKS_HOME=$work/state KUBECONFIG=$work/kubeconfig
+mkdir -p "$BKS_HOME"
+if [ -d "$HOME/.bloody-k8s/assets" ]; then cp -Rc "$HOME/.bloody-k8s/assets" "$BKS_HOME/assets"; fi
 clean() {
   code=$?
-  if [ $code != 0 ]; then tail -20 "$BLOOD_K8S_HOME/clusters/t/console.log" || true; fi
-  out/blood-k8s delete t >/dev/null 2>&1 || true
+  if [ $code != 0 ]; then tail -20 "$BKS_HOME/clusters/t/console.log" || true; fi
+  out/bks delete t >/dev/null 2>&1 || true
   rm -rf "$work"
   exit $code
 }
@@ -31,7 +31,7 @@ refused() { ! get "$@"; }
 # How many IPv4 addresses a name has, as a pod sees it.
 addresses() { [ "$(kubectl exec other -- nslookup -type=a "$1" 2>/dev/null | sed 1,2d | grep -c '^Address: [0-9.]*$')" "$2" "$3" ]; }
 
-out/blood-k8s create t --port 18443 --publish 18080:30080
+out/bks create t --port 18443 --publish 18080:30080
 kubectl apply -f tests/workload.yaml >/dev/null
 kubectl wait --for=condition=Ready pod --all --timeout=90s >/dev/null && ok "pods run"
 soon "a pod reaches a Service by name" get client http://web
@@ -44,19 +44,19 @@ soon "the Mac reaches a published port" curl -fsS -o /dev/null http://127.0.0.1:
 kubectl exec client -- sh -c 'echo kept > /data/file'
 kubectl create configmap kept --from-literal=a=b >/dev/null
 
-out/blood-k8s stop t
-[ -z "$(pgrep -f "$BLOOD_K8S_HOME/clusters/t/ctl.sock")" ] || fail "stop leaves the VM running"
-grep -q 'Power down' "$BLOOD_K8S_HOME/clusters/t/console.log" && ok "the VM shuts down by itself"
-out/blood-k8s start t
+out/bks stop t
+[ -z "$(pgrep -f "$BKS_HOME/clusters/t/ctl.sock")" ] || fail "stop leaves the VM running"
+grep -q 'Power down' "$BKS_HOME/clusters/t/console.log" && ok "the VM shuts down by itself"
+out/bks start t
 [ "$(kubectl get configmap kept -o jsonpath='{.data.a}')" = b ] && ok "objects survive a restart"
 soon "pods come back" get client http://web
 soon "a volume survives a restart" sh -c '[ "$(kubectl exec client -- cat /data/file 2>/dev/null)" = kept ]'
 soon "policies come back" refused other http://web
 
-out/blood-k8s delete t
-[ ! -e "$BLOOD_K8S_HOME/clusters/t" ] && ! kubectl config get-contexts blood-k8s-t >/dev/null 2>&1 && ok "delete leaves nothing"
+out/bks delete t
+[ ! -e "$BKS_HOME/clusters/t" ] && ! kubectl config get-contexts bks-t >/dev/null 2>&1 && ok "delete leaves nothing"
 
-out/blood-k8s create t --port 18443 --nodes 2 --memory 1536 --publish 18080:30080
+out/bks create t --port 18443 --nodes 2 --memory 1536 --publish 18080:30080
 [ "$(kubectl get nodes --no-headers | grep -c ' Ready ')" = 2 ] && ok "both nodes are ready"
 kubectl apply -f tests/nodes.yaml >/dev/null
 kubectl rollout status daemonset/web --timeout=90s >/dev/null
@@ -67,10 +67,10 @@ both() { for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do "$@" 2>
 soon "a pod reaches the pods of both nodes" both kubectl exec client -- wget -qO- -T 3 http://web
 soon "the Mac reaches the pods of both nodes" both curl -fsS -m 3 http://127.0.0.1:18080
 kubectl logs client >/dev/null && ok "the API server reaches the second kubelet"
-out/blood-k8s stop t
-[ -z "$(pgrep -f "$BLOOD_K8S_HOME/clusters/t/")" ] || fail "stop leaves a VM running"
-out/blood-k8s start t
+out/bks stop t
+[ -z "$(pgrep -f "$BKS_HOME/clusters/t/")" ] || fail "stop leaves a VM running"
+out/bks start t
 kubectl rollout status daemonset/web --timeout=90s >/dev/null
 soon "both nodes come back" both kubectl exec client -- wget -qO- -T 3 http://web
-out/blood-k8s delete t
+out/bks delete t
 echo "all passed"

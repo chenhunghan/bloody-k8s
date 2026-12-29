@@ -16,8 +16,8 @@ pub const POD_CIDR: str = "10.244.0.0/16"
 pub const MAX_NODES: u64 = 10
 
 /// The data disk: everything that outlives a restart.
-pub const DATA: str = "/var/lib/blood-k8s"
-pub const PKI: str = "/var/lib/blood-k8s/pki"
+pub const DATA: str = "/var/lib/bloody-k8s"
+pub const PKI: str = "/var/lib/bloody-k8s/pki"
 /// The kubelet's directory, on the data disk. Storage drivers have this path
 /// built in.
 pub const KUBELET: str = "/var/lib/kubelet"

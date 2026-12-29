@@ -57,7 +57,7 @@ fn assets(home: str) -> str needs { Host } fails { Problem, std.sys.IoError } {
     let _ = run(curl)?
     for a in missing {
         let archive = "$work/${a.file}.tgz"
-        if digest_of(archive)? != a.digest { fail Problem { why: "${a.file}.tgz is not the file this version of blood-k8s expects" } }
+        if digest_of(archive)? != a.digest { fail Problem { why: "${a.file}.tgz is not the file this version of bloody-k8s expects" } }
         // bsdtar keeps the holes of the 16 GiB data disk.
         let _ = run(["/usr/bin/tar", "-xzf", archive, "-C", work.clone(), a.file.clone()])?
         std.sys.Fs.rename("$work/${a.file}", "$dir/${a.file}")?

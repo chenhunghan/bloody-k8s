@@ -1,15 +1,15 @@
-/// The `blood-k8s` command.
+/// The `bks` command.
 namespace app
 
 const HELP: str = """
-    blood-k8s: a small Kubernetes in a microVM
+    bloody-k8s: a small Kubernetes in a microVM
 
-      blood-k8s create [NAME] [--cpus 2] [--memory 2048] [--port PORT]
-                       [--nodes 1] [--publish HOST:NODEPORT]...
-      blood-k8s start | stop | delete [NAME]
-      blood-k8s list
-      blood-k8s kubeconfig [NAME]     print the path of its kubeconfig
-      blood-k8s logs [NAME]           print the VM's console
+      bks create [NAME] [--cpus 2] [--memory 2048] [--port PORT]
+                 [--nodes 1] [--publish HOST:NODEPORT]...
+      bks start | stop | delete [NAME]
+      bks list
+      bks kubeconfig [NAME]   print the path of its kubeconfig
+      bks logs [NAME]         print the VM's console
 
     NAME is dev by default. --memory is in MiB. Each node is a VM with
     that many CPUs and that much memory.
@@ -104,7 +104,7 @@ fn command(args: Vec<str>) needs { Host } fails { Problem, std.sys.IoError } {
             let _ = load(s.name)?
             std.sys.Stdio.write_out(std.sys.Fs.read("${directory(s.name)?}/console.log")?)?
         }
-        _ => fail Problem { why: "there is no command $what: see blood-k8s help" }
+        _ => fail Problem { why: "there is no command $what: see bks help" }
     }
 }
 
@@ -116,11 +116,11 @@ pub fn main() -> u8 {
             0
         } catch {
             Problem { why } => {
-                say("blood-k8s: $why")
+                say("bks: $why")
                 1
             }
             std.sys.IoError { kind, path } => {
-                say("blood-k8s: $path: ${kind.message()}")
+                say("bks: $path: ${kind.message()}")
                 1
             }
         }

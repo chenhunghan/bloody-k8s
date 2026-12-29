@@ -14,7 +14,7 @@ at = """static void virtnet_receive_done(struct virtnet_info *vi, struct receive
 {
 """
 use = "\tif (virtio_net_handle_csum_offload(skb, &hdr->hdr, vi->rx_tnl_csum)) {\n"
-helper = """/* blood-k8s: completes the header of a TCP segment that came without a checksum. */
+helper = """/* bloody-k8s: completes the header of a TCP segment that came without a checksum. */
 static void virtnet_tcp_csum_partial(struct virtnet_info *vi, struct sk_buff *skb,
 				     struct virtio_net_hdr *hdr)
 {

@@ -1,4 +1,4 @@
-# What blood-k8s changes in bend-vk8s's kernel.
+# What bloody-k8s changes in bend-vk8s's kernel.
 
 # Run the node's programs in place, from memory the host maps from a file:
 # a pmem-region of the device tree, with EROFS on it.
