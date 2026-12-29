@@ -18,9 +18,9 @@ pub const COMPACT_SECONDS: u64 = 600
 /// less it costs more than it returns.
 const SCATTERED_PAGES: u64 = 1024
 const BUSY_PERCENT: u64 = 10
-const KEEP_KIB: u64 = 65536
-/// How far past what the node needs the cache may grow.
-const GROWTH_KIB: u64 = 65536
+const KEEP_KIB: u64 = 8192
+/// How far past what the node needs, and half of that, the cache may grow.
+const GROWTH_KIB: u64 = 16384
 /// How many turns the node gets to read back what it needs.
 const SETTLE: u64 = 2
 /// How many turns until what the node needs is found out anew: an hour.
@@ -103,7 +103,8 @@ pub fn Reclaim.next(mut r: Reclaim, now: Counters) -> u64 {
     if r.since < SETTLE { return 0 }
     if r.since == SETTLE { r.needs_kib = now.cache_kib }
     if r.since > FORGET { r.needs_kib = 0 }
-    let enough = std.num.max(r.needs_kib, KEEP_KIB) + GROWTH_KIB
+    let needs = std.num.max(r.needs_kib, KEEP_KIB)
+    let enough = needs + needs / 2 + GROWTH_KIB
     if !rested(then, now) || now.cache_kib < enough { return 0 }
     r.since = 0
     now.cache_kib - KEEP_KIB

@@ -63,8 +63,9 @@ pub fn check_name(name: str) fails { BadName } {
 pub fn command_line(c: Cluster) -> str {
     // Huge pages only for programs that ask: they would back the unused parts
     // of each daemon's heap too. Unbound kernel work runs on a CPU that is
-    // awake already.
-    let line = "console=ttyAMA0 quiet panic=5 transparent_hugepage=madvise workqueue.power_efficient=1 bk.name=${c.name} bk.port=${c.port}"
+    // awake already. The kernel's tables of files and connections would be sized
+    // for a server.
+    let line = "console=ttyAMA0 quiet panic=5 transparent_hugepage=madvise workqueue.power_efficient=1 dhash_entries=32768 ihash_entries=16384 thash_entries=4096 bk.name=${c.name} bk.port=${c.port}"
     if c.nodes > 1 { line.push(" bk.nodes=${c.nodes} bk.node=${c.node}") }
     line
 }

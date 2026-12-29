@@ -37,7 +37,7 @@ fn say(text: str) needs { std.sys.Stdio, std.sys.Clock } {
 fn environment(memory: str) -> Vec<str> {
     let env: Vec<str> = ["PATH=${plan.BIN}:/usr/sbin:/usr/bin:/sbin:/bin", "HOME=/tmp"]
     if !memory.is_empty() {
-        env.push("GOGC=50")
+        env.push("GOGC=30")
         // Each thread that runs Go code keeps caches of its own.
         env.push("GOMAXPROCS=1")
         env.push("GOMEMLIMIT=$memory")

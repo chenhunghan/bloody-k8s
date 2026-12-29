@@ -87,13 +87,13 @@ test "an idle node gives up cache once, then only what it doesn't need" {
     assert turn(mut r, mut now, 0, 400000) == 0
     // Busy.
     assert turn(mut r, mut now, 50, 400000) == 0
-    assert turn(mut r, mut now, 5, 400000) == 400000 - 65536
+    assert turn(mut r, mut now, 5, 400000) == 400000 - 8192
     // It reads back 200000 KiB, and that is left alone.
     assert turn(mut r, mut now, 5, 150000) == 0
     assert turn(mut r, mut now, 5, 200000) == 0
     assert turn(mut r, mut now, 5, 250000) == 0
     // An image is pulled.
-    assert turn(mut r, mut now, 5, 420000) == 420000 - 65536
+    assert turn(mut r, mut now, 5, 420000) == 420000 - 8192
 }
 
 test "what the node needs is found out anew every hour" {
@@ -107,7 +107,7 @@ test "what the node needs is found out anew every hour" {
 test "a small cache is left alone" {
     let r = Reclaim {}
     let now = Counters {}
-    for _ in 0..200 { assert turn(mut r, mut now, 0, 120000) == 0 }
+    for _ in 0..200 { assert turn(mut r, mut now, 0, 24000) == 0 }
 }
 
 test "an idle node is one that is busy less than a tenth of the time" {
