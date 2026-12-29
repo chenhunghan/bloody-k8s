@@ -4,7 +4,10 @@ fn example() -> Cluster { Cluster { name: "dev", port: 17443 } }
 
 test "the guest reads back the cluster the host named" {
     assert from_command_line(command_line(example()))? == example()
+    let second = Cluster { name: "dev", port: 17443, nodes: 2, node: 1 }
+    assert from_command_line(command_line(second))? == second
     assert (try from_command_line("console=ttyAMA0 quiet")) is .Err(_)
+    assert (try from_command_line("bk.name=dev bk.port=17443 bk.nodes=2 bk.node=2")) is .Err(_)
 }
 
 test "cluster names are safe everywhere they are used" {
@@ -19,6 +22,12 @@ test "the mailbox carries the kubeconfig, and an empty disk carries nothing" {
     let blank: Vec<u8> = [0u8 for _ in 0..4096]
     assert unseal(blank) is .None
     assert unseal(seal("cut short").view_of()[0..15]) is .None
+}
+
+test "what other nodes join with comes after the kubeconfig" {
+    let (kubeconfig, joins) = read_joins("apiVersion: v1\nkind: Config\n#join 1 YWJj\n#join 2 ZGVm\n")
+    assert kubeconfig == "apiVersion: v1\nkind: Config\n"
+    assert joins == ["YWJj", "ZGVm"]
 }
 
 test "a program is appended as a newc archive" {
@@ -40,6 +49,14 @@ test "the boot starts each daemon after what it needs" {
         if step is .Write { path, .. } { if path.starts_with("/run/one/") { order.push(path[9..].clone()) } }
     }
     assert order == ["containerd", "kine", "kubernetes", "kube-apiserver", "kube-controller-manager", "kubelet", "kube-proxy", "names", "kube-router"]
+}
+
+test "a node without the control plane runs only what a node needs" {
+    let order: Vec<str> = []
+    for step in boot(Cluster { name: "dev", port: 17443, nodes: 2, node: 1 }) {
+        if step is .Write { path, text } { if path.starts_with("/run/one/") && text != "-" { order.push(path[9..].clone()) } }
+    }
+    assert order == ["kubelet", "kube-proxy", "kube-router"]
 }
 
 test "pod traffic is let through only once policies are synced" {

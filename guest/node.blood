@@ -204,7 +204,8 @@ fn Node.carry_out(mut n: Node, step: plan.Step) needs { Host } fails { Halt } {
             n.until("the network policies", seconds, 250, { => plan.policies_synced(output(["/usr/sbin/iptables", "-w", "-S", "KUBE-ROUTER-FORWARD"])) })?
             must(run(["/usr/sbin/iptables-restore", "-w", "--noflush", "/run/firewall-open"]))?
         }
-        .Publish { kubeconfig } => { let _ = publish(std.sys.Fs.read_text(kubeconfig) ?? "error: the kubeconfig is missing") }
+        .Receive { path } => write_file(path, plan.unseal(std.sys.Fs.read(plan.MAILBOX_DISK) ?? []) ?? "")?
+        .Publish { path } => { let _ = publish(std.sys.Fs.read_text(path) ?? "error: $path is missing") }
     }
 }
 

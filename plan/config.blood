@@ -4,11 +4,12 @@ namespace plan
 /// kubeadm makes the certificates and kubeconfigs from this. Nothing else of
 /// kubeadm is used.
 pub fn kubeadm_config(c: Cluster) -> str {
+    let ip = node_ip(c, 0)
     """
     apiVersion: kubeadm.k8s.io/v1beta4
     kind: InitConfiguration
     localAPIEndpoint:
-      advertiseAddress: $NODE_IP
+      advertiseAddress: $ip
       bindPort: 6443
     nodeRegistration:
       name: ${c.name}
@@ -17,7 +18,7 @@ pub fn kubeadm_config(c: Cluster) -> str {
     kind: ClusterConfiguration
     clusterName: ${c.name}
     kubernetesVersion: $KUBERNETES
-    controlPlaneEndpoint: $NODE_IP:6443
+    controlPlaneEndpoint: $ip:6443
     certificatesDir: $PKI
     networking:
       serviceSubnet: $SERVICE_CIDR
@@ -27,7 +28,7 @@ pub fn kubeadm_config(c: Cluster) -> str {
       certSANs:
       - 127.0.0.1
       - localhost
-      - $NODE_IP
+      - $ip
       - $GATEWAY
       - ${c.name}
 
@@ -88,12 +89,13 @@ pub fn containerd_config() -> str {
     """
 }
 
-/// One node needs no overlay network: a bridge is enough.
-pub fn cni_config() -> str {
+/// A bridge on each node is enough: the nodes have routes to each other's pods.
+pub fn cni_config(c: Cluster) -> str {
+    let pods = pods_of(c.node)
     """
     {"cniVersion":"1.0.0","name":"blood-k8s","plugins":[
     {"type":"bridge","bridge":"cni0","isGateway":true,"isDefaultGateway":true,"hairpinMode":true,
-    "ipam":{"type":"host-local","ranges":[[{"subnet":"$NODE_POD_CIDR"}]],"routes":[{"dst":"$POD_CIDR"}]}},
+    "ipam":{"type":"host-local","ranges":[[{"subnet":"$pods"}]],"routes":[{"dst":"$POD_CIDR"}]}},
     {"type":"portmap","capabilities":{"portMappings":true}}]}
 
     """
@@ -101,7 +103,8 @@ pub fn cni_config() -> str {
 
 /// iptables-restore input. Until kube-router has synced its policies once, no
 /// pod packet passes; pods reach the world under the node's address.
-pub fn firewall_closed() -> str {
+pub fn firewall_closed(c: Cluster) -> str {
+    let pods = pods_of(c.node)
     """
     *mangle
     :BK-NETPOL-GATE - [0:0]
@@ -111,7 +114,7 @@ pub fn firewall_closed() -> str {
     -I INPUT 1 -j BK-NETPOL-GATE
     COMMIT
     *nat
-    -A POSTROUTING -s $NODE_POD_CIDR ! -d $POD_CIDR -o eth0 -j MASQUERADE
+    -A POSTROUTING -s $pods ! -d $POD_CIDR -o eth0 -j MASQUERADE
     COMMIT
 
     """
@@ -132,7 +135,8 @@ pub fn policies_synced(rules: str) -> bool {
 /// network policies can select it, but it runs PID 1's own program: nothing is
 /// pulled. The API server's endpoints are written once here instead of being
 /// renewed for ever by its lease reconciler.
-pub fn manifests() -> str {
+pub fn manifests(c: Cluster) -> str {
+    let ip = node_ip(c, 0)
     """
     apiVersion: rbac.authorization.k8s.io/v1
     kind: ClusterRoleBinding
@@ -175,7 +179,7 @@ pub fn manifests() -> str {
       labels: {kubernetes.io/service-name: kubernetes}
     addressType: IPv4
     endpoints:
-    - addresses: ["$NODE_IP"]
+    - addresses: ["$ip"]
       conditions: {ready: true}
     ports:
     - {name: https, port: 6443, protocol: TCP}
@@ -187,7 +191,7 @@ pub fn manifests() -> str {
       namespace: default
       labels: {endpointslice.kubernetes.io/skip-mirror: "true"}
     subsets:
-    - addresses: [{ip: "$NODE_IP"}]
+    - addresses: [{ip: "$ip"}]
       ports: [{name: https, port: 6443, protocol: TCP}]
     ---
     apiVersion: apps/v1
@@ -208,6 +212,8 @@ pub fn manifests() -> str {
           enableServiceLinks: false
           priorityClassName: system-cluster-critical
           dnsPolicy: Default
+          # Where the names are.
+          nodeSelector: {kubernetes.io/hostname: "${c.name}"}
           terminationGracePeriodSeconds: 1
           securityContext:
             seccompProfile: {type: RuntimeDefault}

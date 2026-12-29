@@ -13,6 +13,7 @@ get() { [ -e "$2" ] || { curl -fsSL --retry 3 -o "$2.new" "$1" && echo "$3  $2.n
 get https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.tar.xz linux.txz 87363c24f10e06321eb362765521094e94471f6bff8bce2d6b3e40f39f004953
 get https://raw.githubusercontent.com/kairos-io/hadron/v0.6.3/files/kernel/cloud-arm64.config cloud.config 68f7bb05781caaa474ffe2b0ca4d95935cfe425f8668e0a8cee0dbf62a19db49
 [ -e linux-7.3/Makefile ] || tar -xJf linux.txz
+python3 patch.py
 export KBUILD_BUILD_TIMESTAMP='Thu Oct 22 12:36:20 UTC 2026' KBUILD_BUILD_USER=blood-k8s KBUILD_BUILD_HOST=arm64 KBUILD_BUILD_VERSION=1
 mkdir -p build
 args=(-C linux-7.3 O="$PWD/build" ARCH=arm64 LLVM=1 LOCALVERSION=)

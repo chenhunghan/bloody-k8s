@@ -1,9 +1,29 @@
 /// The small disk through which the guest tells the host that the cluster is
-/// ready: a magic number, a length and the admin kubeconfig.
+/// ready: a magic number, a length and the admin kubeconfig. The host leaves
+/// another node what it joins with, in the same form.
 namespace plan
 
 pub const MAILBOX_SIZE: u64 = 1 << 20
 const MAGIC: str = "BK8SRDY1"
+
+/// Starts a line after the kubeconfig: a node's number, a space, and what that
+/// node joins with.
+pub const JOIN: str = "#join "
+
+/// The kubeconfig alone, and what each other node joins with.
+pub fn read_joins(text: str) -> (str, Vec<str>) {
+    let kubeconfig = ""
+    let joins: Vec<str> = []
+    for line in text.trim_end().split("\n") {
+        if line.starts_with(JOIN) {
+            joins.push((line.split(" ").get(2) ?? "").clone())
+        } else {
+            kubeconfig.push(line)
+            kubeconfig.push("\n")
+        }
+    }
+    (kubeconfig, joins)
+}
 
 pub fn seal(text: str) -> Vec<u8> {
     let out = std.bytes.Bytes.new()

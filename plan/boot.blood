@@ -24,8 +24,10 @@ pub enum Step {
     WaitRun { args: Vec<str>, seconds: u64 }
     /// Waits for the network policies' first sync, then lets pod traffic pass.
     OpenFirewall { seconds: u64 }
-    /// Hands the host the kubeconfig: the cluster is ready.
-    Publish { kubeconfig: str }
+    /// Writes what the host left on the mailbox disk to a file.
+    Receive { path: str }
+    /// Hands the host this file: the node is ready.
+    Publish { path: str }
 }
 
 pub const BUSYBOX: str = "/bin/busybox"
@@ -39,8 +41,10 @@ fn mount(fs: str, source: str, target: str, options: str) -> Step {
 
 fn write(path: str, text: str) -> Step { .Write { path: path.clone(), text: text.clone() } }
 
-fn kubectl(args: Vec<str>) -> Vec<str> {
-    let all: Vec<str> = ["$BIN/kubectl", "--kubeconfig=$ADMIN"]
+fn kubectl(args: Vec<str>) -> Vec<str> { kubectl_as(ADMIN, args) }
+
+fn kubectl_as(who: str, args: Vec<str>) -> Vec<str> {
+    let all: Vec<str> = ["$BIN/kubectl", "--kubeconfig=$who"]
     all.append_cloned(args)
     all
 }
@@ -56,6 +60,9 @@ const NAMES: str = "/run/names"
 /// Kubernetes is one process, kube/one.go, that runs a component as soon as its
 /// flags are there. When it is started again, all of them are.
 fn component(name: str, flags: Vec<str>) -> Step { write("$ONE/$name", std.text.join(flags, "\n")) }
+
+/// A component that this node does without.
+fn no_component(name: str) -> Step { write("$ONE/$name", "-") }
 
 fn system() -> Vec<Step> {
     [
@@ -87,22 +94,37 @@ fn system() -> Vec<Step> {
 }
 
 fn network(c: Cluster) -> Vec<Step> {
-    [
+    let name = node_name(c, c.node)
+    let steps: Vec<Step> = [
         shell("""
-            hostname ${c.name}
+            hostname $name
             ip link set lo up
             ip link set eth0 up
-            ip addr add $NODE_IP/24 dev eth0
+            ip addr add $NAT_IP/24 dev eth0
             ip route add default via $GATEWAY
             """)
         write("/etc/resolv.conf", "nameserver $RESOLVER\n")
-        write("/etc/hosts", "127.0.0.1 localhost\n$NODE_IP ${c.name}\n")
+        write("/etc/hosts", "127.0.0.1 localhost\n${node_ip(c, c.node)} $name\n")
     ]
+    if c.nodes > 1 {
+        let script = "ip link set eth1 up\nip addr add ${node_ip(c, c.node)}/24 dev eth1\n"
+        for other in 0..c.nodes { if other != c.node { script.push("ip route add ${pods_of(other)} via ${node_ip(c, other)}\n") } }
+        steps.push(shell(script))
+    }
+    steps
 }
 
 /// The certificates last a year. They are made at the first boot, and again
 /// at a boot half a year later; the CAs and the service account key stay.
 fn certificates(c: Cluster) -> Vec<Step> {
+    // What each other node joins with, a line for the host at the end of the
+    // kubeconfig.
+    let joins = ""
+    for node in 1..c.nodes {
+        joins.push("mkdir -p join\n$BIN/kubeadm kubeconfig user --config $DATA/kubeadm.yaml --org system:nodes --client-name system:node:${node_name(c, node)} > join/kubelet.conf\n")
+        joins.push("cp ca.crt kube-proxy.conf join/\necho \"$JOIN$node $$(tar -cz -C join . | base64 | tr -d '\\n')\" >> host.conf\n")
+    }
+    if c.nodes > 1 { joins.push("rm -rf join\n") }
     [
         write("$DATA/kubeadm.yaml", kubeadm_config(c))
         shell("""
@@ -117,9 +139,10 @@ fn certificates(c: Cluster) -> Vec<Step> {
             $BIN/kubeadm init phase certs all --config $DATA/kubeadm.yaml
             $BIN/kubeadm init phase kubeconfig all --config $DATA/kubeadm.yaml --kubeconfig-dir $PKI
             $BIN/kubeadm kubeconfig user --config $DATA/kubeadm.yaml --client-name system:kube-proxy > kube-proxy.conf
-            sed -e 's#https://$NODE_IP:6443#https://127.0.0.1:${c.port}#' -e 's#kubernetes-super-admin@${c.name}#blood-k8s-${c.name}#g' \\
+            sed -e 's#https://${node_ip(c, 0)}:6443#https://127.0.0.1:${c.port}#' -e 's#kubernetes-super-admin@${c.name}#blood-k8s-${c.name}#g' \\
               -e 's#kubernetes-super-admin#blood-k8s-${c.name}#g' -e 's#name: ${c.name}$$#name: blood-k8s-${c.name}#' \\
               -e 's#cluster: ${c.name}$$#cluster: blood-k8s-${c.name}#' super-admin.conf > host.conf
+            $joins
             sync
             touch made
             """)
@@ -128,13 +151,13 @@ fn certificates(c: Cluster) -> Vec<Step> {
 
 /// What the runtime needs on disk. Containers do not survive a restart, so the
 /// kubelet starts from nothing.
-fn node_files() -> Vec<Step> {
+fn node_files(c: Cluster) -> Vec<Step> {
     [
         write("/etc/containerd/config.toml", containerd_config())
         write("/etc/kubernetes/kubelet.yaml", kubelet_config())
-        write("/etc/kubernetes/manifests.yaml", manifests())
-        write("/etc/cni/net.d/10-blood-k8s.conflist", cni_config())
-        write("/run/firewall-closed", firewall_closed())
+        write("/etc/kubernetes/manifests.yaml", manifests(c))
+        write("/etc/cni/net.d/10-blood-k8s.conflist", cni_config(c))
+        write("/run/firewall-closed", firewall_closed(c))
         write("/run/firewall-open", firewall_open())
         shell("""
             mkdir -p /opt/cni/bin $DATA/log $DATA/kubelet $KUBELET $NAMES
@@ -162,39 +185,91 @@ pub const TIDY: str = """
     fstrim /var/lib/blood-k8s
     """
 
+/// The one image that every pod needs.
+fn pause_image() -> Step {
+    shell("""
+        ctr="$BIN/ctr --address $CONTAINERD_SOCK -n k8s.io images"
+        if [ -n "$$($$ctr ls -q name==registry.k8s.io/pause:3.10.2)" ]; then exit 0; fi
+        $$ctr import --local --discard-unpacked-layers $BIN/pause-image.tar
+        """)
+}
+
+/// Gives a node of several its range of pod addresses. The API lets it be set
+/// once, so this succeeds again after a restart.
+fn own_pods(c: Cluster, who: str) -> Vec<Step> {
+    let pods = pods_of(c.node)
+    let name = node_name(c, c.node)
+    let steps: Vec<Step> = [.WaitRun { args: kubectl_as(who, ["wait", "--for=create", "--timeout=30s", "node/$name"]), seconds: 120 }]
+    if c.nodes > 1 { steps.push(.WaitRun { args: kubectl_as(who, ["patch", "node", name.clone(), "--patch={\"spec\":{\"podCIDR\":\"$pods\",\"podCIDRs\":[\"$pods\"]}}"]), seconds: 60 }) }
+    steps.push(.WaitRun { args: kubectl_as(who, ["wait", "--for=jsonpath={.spec.podCIDR}", "--timeout=30s", "node/$name"]), seconds: 120 })
+    steps
+}
+
+/// The boot of a node without the control plane.
+fn join(c: Cluster) -> Vec<Step> {
+    let who = "$PKI/kubelet.conf"
+    let steps: Vec<Step> = [
+        .Receive { path: "/run/join" }
+        shell("mkdir -p $PKI && base64 -d /run/join | tar -xz -C $PKI && rm /run/join")
+        .WaitFile { path: CONTAINERD_SOCK, seconds: 60 }
+        pause_image()
+        .WaitRun { args: kubectl_as(who, ["get", "--raw=/readyz"]), seconds: 60 }
+        no_component("kine")
+        no_component("kube-apiserver")
+        no_component("kube-controller-manager")
+        component("kubelet", kubelet_flags(c))
+        component("kube-proxy", proxy_flags(c))
+        no_component("names")
+        start("kubernetes", "1GiB", ["/run/kube-one", ONE])
+    ]
+    steps.append_move(own_pods(c, who))
+    let rest: Vec<Step> = [
+        component("kube-router", policy_flags(c))
+        .OpenFirewall { seconds: 120 }
+        .WaitRun { args: kubectl_as(who, ["wait", "--for=condition=Ready", "--timeout=60s", "node/${node_name(c, c.node)}"]), seconds: 120 }
+        write("/run/joined", "ready")
+        .Publish { path: "/run/joined" }
+    ]
+    steps.append_move(move rest)
+    steps
+}
+
 /// The whole boot.
 pub fn boot(c: Cluster) -> Vec<Step> {
     let steps = system()
     steps.append_move(network(c))
-    steps.append_move(node_files())
+    steps.append_move(node_files(c))
     steps.push(start("containerd", "128MiB", containerd_args()))
+    if c.node > 0 {
+        steps.append_move(join(c))
+        return steps
+    }
     steps.append_move(certificates(c))
     let api: Vec<Step> = [
         component("kine", kine_flags())
         start("kubernetes", "1GiB", ["/run/kube-one", ONE])
         .WaitFile { path: "$DATA/kine.sock", seconds: 60 }
-        component("kube-apiserver", apiserver_flags())
+        component("kube-apiserver", apiserver_flags(c))
         .WaitFile { path: CONTAINERD_SOCK, seconds: 60 }
-        shell("""
-            ctr="$BIN/ctr --address $CONTAINERD_SOCK -n k8s.io images"
-            if [ -n "$$($$ctr ls -q name==registry.k8s.io/pause:3.10.2)" ]; then exit 0; fi
-            $$ctr import --local --discard-unpacked-layers $BIN/pause-image.tar
-            """)
+        pause_image()
         .WaitRun { args: kubectl(["get", "--raw=/readyz"]), seconds: 180 }
-        component("kube-controller-manager", controllers_flags())
+        component("kube-controller-manager", controllers_flags(c))
         component("kubelet", kubelet_flags(c))
         component("kube-proxy", proxy_flags(c))
         component("names", names_flags())
         .WaitRun { args: kubectl(["apply", "--server-side", "--force-conflicts", "--field-manager=blood-k8s", "-f", "/etc/kubernetes/manifests.yaml"]), seconds: 60 }
-        .WaitRun { args: kubectl(["wait", "--for=create", "--for=jsonpath={.spec.podCIDR}", "--timeout=30s", "node/${c.name}"]), seconds: 120 }
+    ]
+    steps.append_move(move api)
+    steps.append_move(own_pods(c, ADMIN))
+    let rest: Vec<Step> = [
         component("kube-router", policy_flags(c))
         .OpenFirewall { seconds: 120 }
         .WaitRun { args: kubectl(["wait", "--for=condition=Ready", "--timeout=60s", "node/${c.name}"]), seconds: 120 }
         // After a restart the API still tells of the pods as they were, so ask
         // the DNS service itself: it takes the runtime, a pod and the proxy.
         .WaitRun { args: [BUSYBOX, "timeout", "1", "nslookup", "kubernetes.default.svc.cluster.local", DNS_IP], seconds: 180 }
-        .Publish { kubeconfig: "$PKI/host.conf" }
+        .Publish { path: "$PKI/host.conf" }
     ]
-    steps.append_move(move api)
+    steps.append_move(move rest)
     steps
 }

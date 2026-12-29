@@ -1,6 +1,6 @@
 #!/bin/sh
 # Every check, then a real cluster: pods, DNS, Services, network policies, a
-# published port, the internet, a restart and a deletion.
+# published port, the internet, a restart and a deletion. Then one of two nodes.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -55,4 +55,22 @@ soon "policies come back" refused other http://web
 
 out/blood-k8s delete t
 [ ! -e "$BLOOD_K8S_HOME/clusters/t" ] && ! kubectl config get-contexts blood-k8s-t >/dev/null 2>&1 && ok "delete leaves nothing"
+
+out/blood-k8s create t --port 18443 --nodes 2 --memory 1536 --publish 18080:30080
+[ "$(kubectl get nodes --no-headers | grep -c ' Ready ')" = 2 ] && ok "both nodes are ready"
+kubectl apply -f tests/nodes.yaml >/dev/null
+kubectl rollout status daemonset/web --timeout=90s >/dev/null
+kubectl wait --for=condition=Ready pod/client --timeout=90s >/dev/null
+# From the Mac, or from the second node by the name that the first one's DNS
+# server has, the Service leads to a pod on either node.
+both() { for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do "$@" 2>/dev/null; done | sort -u | tr '\n' ' ' | grep -qx 't t-2 '; }
+soon "a pod reaches the pods of both nodes" both kubectl exec client -- wget -qO- -T 3 http://web
+soon "the Mac reaches the pods of both nodes" both curl -fsS -m 3 http://127.0.0.1:18080
+kubectl logs client >/dev/null && ok "the API server reaches the second kubelet"
+out/blood-k8s stop t
+[ -z "$(pgrep -f "$BLOOD_K8S_HOME/clusters/t/")" ] || fail "stop leaves a VM running"
+out/blood-k8s start t
+kubectl rollout status daemonset/web --timeout=90s >/dev/null
+soon "both nodes come back" both kubectl exec client -- wget -qO- -T 3 http://web
+out/blood-k8s delete t
 echo "all passed"

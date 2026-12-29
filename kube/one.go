@@ -7,7 +7,8 @@ package main
 //
 // PID 1 runs it as `kube-one DIR`. A component starts once DIR has a file with
 // its name, one flag per line, so that PID 1 keeps the order of a boot. When a
-// component ends, so does the process, and PID 1 starts all of it again.
+// component ends, so does the process, and PID 1 starts all of it again. A file
+// with only "-" is for a component this node does without.
 
 import (
 	"context"
@@ -139,6 +140,11 @@ func one(dir string) error {
 			return err
 		}
 		waiting = waiting[1:]
+		if string(text) == "-" {
+			// PID 1 has found the API server of another node ready.
+			api = api || next.name == "kube-apiserver"
+			continue
+		}
 		if next.needsAPI && !api {
 			apiReady(ctx)
 			api = true

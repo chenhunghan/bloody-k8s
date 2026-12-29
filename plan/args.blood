@@ -9,12 +9,12 @@ pub fn kine_flags() -> Vec<str> {
     ]
 }
 
-pub fn apiserver_flags() -> Vec<str> {
+pub fn apiserver_flags(c: Cluster) -> Vec<str> {
     [
         "--service-cluster-ip-range=$SERVICE_CIDR"
         "--bind-address=0.0.0.0"
         "--secure-port=6443"
-        "--advertise-address=$NODE_IP"
+        "--advertise-address=${node_ip(c, 0)}"
         // manifests() holds the default/kubernetes endpoints instead.
         "--endpoint-reconciler-type=none"
         "--allow-privileged=true"
@@ -45,7 +45,7 @@ pub fn apiserver_flags() -> Vec<str> {
     ]
 }
 
-fn controller_manager_flags() -> Vec<str> {
+fn controller_manager_flags(c: Cluster) -> Vec<str> {
     [
         "--kubeconfig=$PKI/controller-manager.conf"
         "--authentication-kubeconfig=$PKI/controller-manager.conf"
@@ -59,7 +59,9 @@ fn controller_manager_flags() -> Vec<str> {
         "--cluster-signing-cert-file=$PKI/ca.crt"
         "--cluster-signing-key-file=$PKI/ca.key"
         "--service-cluster-ip-range=$SERVICE_CIDR"
-        "--allocate-node-cidrs=true"
+        // Which range a node gets must not depend on who comes first when the
+        // routes to them are fixed: see Kubernetes' part of the boot.
+        "--allocate-node-cidrs=${c.nodes == 1}"
         "--cluster-cidr=$POD_CIDR"
         "--controllers=*,-ttl"
         "--leader-elect=false"
@@ -79,8 +81,8 @@ fn scheduler_flags() -> Vec<str> {
 }
 
 /// The controller manager's flags and the scheduler's: they start together.
-pub fn controllers_flags() -> Vec<str> {
-    let args = controller_manager_flags()
+pub fn controllers_flags(c: Cluster) -> Vec<str> {
+    let args = controller_manager_flags(c)
     args.push("--")
     args.append_move(scheduler_flags())
     args
@@ -93,8 +95,8 @@ pub fn kubelet_flags(c: Cluster) -> Vec<str> {
         "--config=/etc/kubernetes/kubelet.yaml"
         "--kubeconfig=$PKI/kubelet.conf"
         "--root-dir=$KUBELET"
-        "--hostname-override=${c.name}"
-        "--node-ip=$NODE_IP"
+        "--hostname-override=${node_name(c, c.node)}"
+        "--node-ip=${node_ip(c, c.node)}"
         "--housekeeping-interval=30s"
     ]
 }
@@ -103,7 +105,7 @@ pub fn proxy_flags(c: Cluster) -> Vec<str> {
     [
         "--kubeconfig=$PKI/kube-proxy.conf"
         "--cluster-cidr=$POD_CIDR"
-        "--hostname-override=${c.name}"
+        "--hostname-override=${node_name(c, c.node)}"
         "--proxy-mode=iptables"
         "--metrics-bind-address=127.0.0.1:10249"
     ]
@@ -120,7 +122,7 @@ pub fn policy_flags(c: Cluster) -> Vec<str> {
         "--use-nftables-for-netpol=false"
         "--netpol-default-deny=true"
         "--kubeconfig=$PKI/kubelet.conf"
-        "--hostname-override=${c.name}"
+        "--hostname-override=${node_name(c, c.node)}"
         "--service-cluster-ip-range=$SERVICE_CIDR"
         "--health-port=0"
     ]

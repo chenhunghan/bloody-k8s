@@ -5,8 +5,8 @@ set -eu
 cd "$(dirname "$0")/.."
 mkdir -p out
 
-# This commit maps the node's programs into the VM from a file (--pmem).
-VMM_COMMIT=725a88a
+# Older commits can't map the node's programs into the VM from a file (--pmem).
+VMM_COMMIT=545efc1
 VMM_SOURCE=${BEND_VMM:-https://github.com/chenhunghan/bend-vmm}
 if [ "$(cat out/bend-vmm.commit 2>/dev/null)" != "$VMM_COMMIT" ]; then
   rm -rf out/bend-vmm-src

@@ -1,4 +1,5 @@
-/// A cluster on this Mac: one VM, and a directory that holds all of it.
+/// A cluster on this Mac: a VM for each node, and a directory that holds all of
+/// it.
 namespace app
 
 pub struct Problem { why: str }
@@ -23,6 +24,7 @@ pub struct Settings {
     pub port: u64
     pub cpus: u64 = 2
     pub memory: u64 = 2048
+    pub nodes: u64 = 1
     /// More forwards from the host's loopback, as "HOST:GUEST".
     pub publish: Vec<str> = []
 }
@@ -45,22 +47,28 @@ fn load(name: str) -> Settings needs { std.sys.Fs, std.sys.Env } fails { Problem
     std.json.decode<Settings>(text) ?? fail Problem { why: "$path is damaged" }
 }
 
-/// Sends the VMM a command. `.None` means that it isn't running.
-fn ask(name: str, command: str) -> Option<str> needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+/// The directory of one node: the cluster's own is its first node's too.
+fn node_directory(dir: str, node: u64) -> str { if node == 0 { dir.clone() } else { "$dir/node-${node + 1}" } }
+
+/// Sends the VMM of the node in `dir` a command. `.None` means that it isn't
+/// running.
+fn ask(dir: str, command: str) -> Option<str> needs { std.sys.Unix, std.sys.Net } {
     try {
-        let socket = std.sys.Unix.connect("${directory(name)?}/ctl.sock")?
+        let socket = std.sys.Unix.connect("$dir/ctl.sock")?
         defer std.sys.Net.close_quiet(move socket)
         std.sys.Net.send(socket, std.bytes.of_str("$command\n"))?
         let answer = std.bytes.Bytes.new()
         while answer.is_empty() || answer.view_of()[answer.len() - 1] != '\n' { if std.sys.Net.recv_upto(socket, mut answer, 65536)? == 0 { break } }
         .Some(std.bytes.to_str(answer.view_of()) ?? "")
-    } catch {
-        Problem { .. } => .None
-        std.sys.IoError { .. } => .None
-    }
+    } catch { std.sys.IoError { .. } => .None }
 }
 
-fn is_running(name: str) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net } { ask(name, "status") is .Some(_) }
+/// Whether any VM of the cluster is running.
+fn is_running(s: Settings) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net } fails { Problem } {
+    let dir = directory(s.name)?
+    for node in 0..s.nodes { if ask(node_directory(dir, node), "status") is .Some(_) { return true } }
+    false
+}
 
 fn is_free(port: u64) -> bool needs { std.sys.Net } {
     match move (try std.sys.Net.listen(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ListenOptions {})) {
@@ -95,10 +103,11 @@ fn programs() -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoErr
     std.path.parent(path) ?? "."
 }
 
-pub fn vmm_args(s: Settings, dir: str, assets: str, bin: str, initramfs: str) -> Vec<str> {
-    let forwards = "127.0.0.1:${s.port}:6443"
-    for p in s.publish { forwards.push(",127.0.0.1:$p") }
-    [
+/// The VMM's arguments for one node of the cluster in `cluster`.
+pub fn vmm_args(s: Settings, node: u64, cluster: str, assets: str, bin: str, initramfs: str) -> Vec<str> {
+    let dir = node_directory(cluster, node)
+    let c = plan.Cluster { name: s.name.clone(), port: s.port, nodes: s.nodes, node }
+    let args: Vec<str> = [
         "--kernel", "$bin/kernel"
         "--initrd", initramfs.clone()
         // The programs of the node, with Kubernetes as one process (kube/).
@@ -108,22 +117,32 @@ pub fn vmm_args(s: Settings, dir: str, assets: str, bin: str, initramfs: str) ->
         "--console-log", "$dir/console.log,max=8M,keep=1"
         "--mem", "${s.memory}"
         "--cpus", "${s.cpus}"
-        "--forward", forwards
         "--control", "$dir/ctl.sock"
         "--balloon", "free-page-reporting"
-        "--cmdline", plan.command_line(plan.Cluster { name: s.name.clone(), port: s.port })
+        "--cmdline", plan.command_line(c)
     ]
+    if node == 0 {
+        let forwards = "127.0.0.1:${s.port}:6443"
+        for p in s.publish { forwards.push(",127.0.0.1:$p") }
+        args.push("--forward")
+        args.push(forwards)
+    }
+    if s.nodes > 1 {
+        args.push("--lan")
+        args.push("$cluster/lan,ip=${plan.node_ip(c, node)}/24")
+    }
+    args
 }
 
 const SECOND: u64 = 1_000_000_000
 
 fn pause(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
 
-/// Starts the VM and returns once the cluster is ready.
+/// Starts the VMs and returns once the cluster is ready.
 pub fn start(name: str) needs { Host } fails { Problem, std.sys.IoError } {
     let s = load(name)?
     let dir = directory(name)?
-    if is_running(name) { fail Problem { why: "$name is running already" } }
+    if is_running(s)? { fail Problem { why: "$name is running already" } }
     if !is_free(s.port) { fail Problem { why: "port ${s.port} is in use" } }
     let began = std.sys.Clock.now()
     let shared = assets(home()?)?
@@ -132,57 +151,71 @@ pub fn start(name: str) needs { Host } fails { Problem, std.sys.IoError } {
     for (file, script) in [("kernel", "kernel.sh"), ("programs.img", "kube.sh")] {
         if !std.sys.Fs.exists("$bin/$file")? { fail Problem { why: "there is no $bin/$file: build it with scripts/$script" } }
     }
-    let blank: Vec<u8> = [0u8 for _ in 0..plan.MAILBOX_SIZE]
-    std.sys.Fs.write("$dir/mailbox.img", blank)?
-    let args: Vec<str> = ["$bin/bend-vmm"]
-    args.append_move(vmm_args(s, dir, shared, bin, initrd))
-    let log = "$dir/vmm.log"
-    std.sys.Fs.write(log, [])?
     say("starting $name")
-    let vmm = std.sys.spawn_io(std.sys.argv_command(args), std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log, append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true })?
-    let config: Result<str, Problem> = try await_kubeconfig(name, dir, mut vmm)
-    // The VM outlives this command either way, so a failed boot can be looked into.
-    match move vmm.detach() {
-        .Ok(_) => {}
-        .Err(refused) => {
-            let std.sys.IoDetachError { child, .. } = move refused
-            child.abort()
-            fail Problem { why: "cannot leave the VM running" }
-        }
-    }
-    let text = config?
+    launch(dir, "", "$bin/bend-vmm", vmm_args(s, 0, dir, shared, bin, initrd))?
+    let (text, joins) = plan.read_joins(await_node(dir, "")?)
+    if joins.len() + 1 != s.nodes { fail Problem { why: "$name did not say how ${s.nodes - 1} more nodes can join" } }
     std.sys.Fs.write_atomic("$dir/kubeconfig.yaml", std.bytes.of_str(text))?
+    for node in 1..s.nodes { launch(node_directory(dir, node), joins[node - 1], "$bin/bend-vmm", vmm_args(s, node, dir, shared, bin, initrd))? }
+    for node in 1..s.nodes { let _ = await_node(node_directory(dir, node), joins[node - 1])? }
     let took = (std.sys.Clock.now() - began) / (SECOND / 10)
     say("$name is ready after ${took / 10}.${took % 10} s")
 }
 
-/// Waits until the guest has left its kubeconfig on the mailbox disk.
-fn await_kubeconfig(name: str, dir: str, mut vmm: std.sys.IoChild) -> str needs { Host } fails { Problem } {
-    let deadline = std.sys.Clock.now() + 600 * SECOND
-    while std.sys.Clock.now() < deadline {
-        pause(100)
-        if (try vmm.try_wait()) is .Ok(.Some(_)) { fail Problem { why: "the VM ended: see $dir/vmm.log and $dir/console.log" } }
-        let disk = std.sys.Fs.read("$dir/mailbox.img") ?? []
-        if plan.unseal(disk) is .Some(text) {
-            if text.starts_with("error: ") { fail Problem { why: "$name did not start: ${text[7..]}" } }
-            return text.clone()
+/// Starts the VM of the node in `dir`, with `mail` on its mailbox disk. The VM
+/// outlives this command, so that a failed boot can be looked into.
+fn launch(dir: str, mail: str, vmm: str, options: Vec<str>) needs { Host } fails { Problem, std.sys.IoError } {
+    let mailbox: Vec<u8> = if mail.is_empty() { [] } else { plan.seal(mail) }
+    while mailbox.len() < plan.MAILBOX_SIZE { mailbox.push(0) }
+    std.sys.Fs.write("$dir/mailbox.img", mailbox)?
+    let args: Vec<str> = [vmm.clone()]
+    args.append_cloned(options)
+    let log = "$dir/vmm.log"
+    std.sys.Fs.write(log, [])?
+    let child = std.sys.spawn_io(std.sys.argv_command(args), std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: log, append: true }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true })?
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(refused) => {
+            let std.sys.IoDetachError { child: left, .. } = move refused
+            left.abort()
+            fail Problem { why: "cannot leave the VM running" }
         }
     }
-    fail Problem { why: "$name is not ready after 10 minutes: see $dir/console.log" }
 }
 
-/// Shuts the VM down, cleanly if it lets us.
+/// Waits until the guest has replaced `mail` on its mailbox disk, and returns
+/// what it left there.
+fn await_node(dir: str, mail: str) -> str needs { Host } fails { Problem } {
+    let deadline = std.sys.Clock.now() + 600 * SECOND
+    let seen = std.sys.Clock.now()
+    while std.sys.Clock.now() < deadline {
+        pause(100)
+        let disk = std.sys.Fs.read("$dir/mailbox.img") ?? []
+        if plan.unseal(disk) is .Some(text) {
+            if text.starts_with("error: ") { fail Problem { why: "the node in $dir did not start: ${text[7..]}" } }
+            if text != mail { return text.clone() }
+        }
+        if ask(dir, "status") is .Some(_) { seen = std.sys.Clock.now() }
+        // Its socket is there within moments.
+        if std.sys.Clock.now() - seen > 3 * SECOND { fail Problem { why: "the VM ended: see $dir/vmm.log and $dir/console.log" } }
+    }
+    fail Problem { why: "not ready after 10 minutes: see $dir/console.log" }
+}
+
+/// Shuts the VMs down, cleanly if they let us.
 pub fn stop(name: str) needs { Host } fails { Problem, std.sys.IoError } {
-    let _ = load(name)?
-    if ask(name, "powerdown") is .None { return }
+    let s = load(name)?
+    if !is_running(s)? { return }
+    let dir = directory(name)?
     say("stopping $name")
+    for node in 0..s.nodes { let _ = ask(node_directory(dir, node), "powerdown") }
     let deadline = std.sys.Clock.now() + 60 * SECOND
-    while is_running(name) {
+    while is_running(s)? {
         if std.sys.Clock.now() > deadline {
             say("$name did not shut down in a minute: turning it off")
-            let _ = ask(name, "quit")
+            for node in 0..s.nodes { let _ = ask(node_directory(dir, node), "quit") }
             pause(1000)
-            if is_running(name) { fail Problem { why: "cannot stop $name" } }
+            if is_running(s)? { fail Problem { why: "cannot stop $name" } }
             return
         }
         pause(100)
@@ -196,9 +229,13 @@ pub fn create(s: Settings) needs { Host } fails { Problem, std.sys.IoError } {
     let root = home()?
     if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root, 0o700)? }
     let shared = assets(root)?
-    std.sys.Fs.make_dir_all(dir)?
-    // A copy-on-write clone.
-    let _ = run(["/bin/cp", "-c", "$shared/data.img", "$dir/data.img"])?
+    for node in 0..s.nodes {
+        let own = node_directory(dir, node)
+        std.sys.Fs.make_dir_all(own)?
+        // A copy-on-write clone.
+        let _ = run(["/bin/cp", "-c", "$shared/data.img", "$own/data.img"])?
+    }
+    if s.nodes > 1 { std.sys.Fs.create_dir_mode("$dir/lan", 0o700)? }
     std.sys.Fs.write_atomic("$dir/cluster.json", std.bytes.of_str(std.json.encode(s)))?
 }
 
@@ -210,10 +247,17 @@ pub fn delete(name: str) needs { Host } fails { Problem, std.sys.IoError } {
 }
 
 test "the VMM is told everything the cluster needs" {
-    let args = vmm_args(Settings { name: "dev", port: 17443, publish: ["8080:30080"] }, "/c", "/a", "/n", "/i")
+    let args = vmm_args(Settings { name: "dev", port: 17443, publish: ["8080:30080"] }, 0, "/c", "/a", "/n", "/i")
     assert args.contains("127.0.0.1:17443:6443,127.0.0.1:8080:30080")
     assert args.contains("console=ttyAMA0 quiet panic=5 transparent_hugepage=madvise workqueue.power_efficient=1 bk.name=dev bk.port=17443")
     assert args.len() % 2 == 0
+}
+
+test "another node has its own disks, a network to the first, and no ports on the Mac" {
+    let args = vmm_args(Settings { name: "dev", port: 17443, nodes: 2, publish: ["8080:30080"] }, 1, "/c", "/a", "/n", "/i")
+    assert args.contains("/a/base.img:ro:nocache,/c/node-2/data.img,/c/node-2/mailbox.img")
+    assert args.contains("/c/lan,ip=10.245.0.2/24")
+    assert !args.contains("--forward")
 }
 
 test "settings survive being written down" {

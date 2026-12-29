@@ -2,16 +2,17 @@
 namespace app
 
 const HELP: str = """
-    blood-k8s: a small Kubernetes in one microVM
+    blood-k8s: a small Kubernetes in a microVM
 
       blood-k8s create [NAME] [--cpus 2] [--memory 2048] [--port PORT]
-                       [--publish HOST:NODEPORT]...
+                       [--nodes 1] [--publish HOST:NODEPORT]...
       blood-k8s start | stop | delete [NAME]
       blood-k8s list
       blood-k8s kubeconfig [NAME]     print the path of its kubeconfig
       blood-k8s logs [NAME]           print the VM's console
 
-    NAME is dev by default. --memory is in MiB.
+    NAME is dev by default. --memory is in MiB. Each node is a VM with
+    that many CPUs and that much memory.
 
     """
 
@@ -45,6 +46,7 @@ pub fn parse(args: Vec<str>) -> Settings fails { Problem } {
         match word {
             "--cpus" => s.cpus = number(value, "--cpus", 1, 32)?
             "--memory" => s.memory = number(value, "--memory", 1024, 65536)?
+            "--nodes" => s.nodes = number(value, "--nodes", 1, plan.MAX_NODES)?
             "--port" => s.port = number(value, "--port", 1024, 65535)?
             "--publish" => {
                 check_publish(value)?
@@ -91,7 +93,7 @@ fn command(args: Vec<str>) needs { Host } fails { Problem, std.sys.IoError } {
         "list" => {
             for name in names()? {
                 let c = load(name)?
-                print("$name\t${if is_running(name) { "running" } else { "stopped" }}\thttps://127.0.0.1:${c.port}\t${c.cpus} CPUs\t${c.memory} MiB\n")?
+                print("$name\t${if is_running(c)? { "running" } else { "stopped" }}\thttps://127.0.0.1:${c.port}\t${c.cpus} CPUs\t${c.memory} MiB\t${c.nodes} node${if c.nodes == 1 { "" } else { "s" }}\n")?
             }
         }
         "kubeconfig" => {

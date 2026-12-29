@@ -4,16 +4,16 @@ namespace plan
 /// Kubernetes in the pinned guest assets.
 pub const KUBERNETES: str = "v1.36.6"
 
-/// The one node's address behind the VMM's user-mode NAT.
-pub const NODE_IP: str = "10.0.2.15"
+/// A VM's address behind its VMM's user-mode NAT, the same in every VM. It is
+/// also the node's, if there is one.
+pub const NAT_IP: str = "10.0.2.15"
 pub const GATEWAY: str = "10.0.2.2"
 pub const RESOLVER: str = "10.0.2.3"
 
 pub const SERVICE_CIDR: str = "10.96.0.0/16"
 pub const DNS_IP: str = "10.96.0.10"
 pub const POD_CIDR: str = "10.244.0.0/16"
-/// The range the controller manager gives the first, and only, node.
-pub const NODE_POD_CIDR: str = "10.244.0.0/24"
+pub const MAX_NODES: u64 = 10
 
 /// The data disk: everything that outlives a restart.
 pub const DATA: str = "/var/lib/blood-k8s"
@@ -25,7 +25,8 @@ pub const KUBELET: str = "/var/lib/kubelet"
 pub const BIN: str = "/opt/k8s"
 pub const CONTAINERD_SOCK: str = "/run/containerd/containerd.sock"
 
-/// The disk that carries the kubeconfig out to the host.
+/// The disk that carries the kubeconfig out to the host, and to another node
+/// what it joins with.
 pub const MAILBOX_DISK: str = "/dev/vdc"
 
 @derive(std.Eq, std.Show)
@@ -33,7 +34,18 @@ pub struct Cluster {
     pub name: str
     /// The port on the host's loopback that reaches the API server.
     pub port: u64
+    pub nodes: u64 = 1
+    /// Which node this is. Node 0 has the control plane.
+    pub node: u64 = 0
 }
+
+pub fn node_name(c: Cluster, node: u64) -> str { if node == 0 { c.name.clone() } else { "${c.name}-${node + 1}" } }
+
+/// Several nodes meet on a network of their own.
+pub fn node_ip(c: Cluster, node: u64) -> str { if c.nodes == 1 { NAT_IP } else { "10.245.0.${node + 1}" } }
+
+/// The addresses of a node's pods.
+pub fn pods_of(node: u64) -> str { "10.244.$node.0/24" }
 
 pub struct BadName { why: str }
 
@@ -52,18 +64,25 @@ pub fn command_line(c: Cluster) -> str {
     // Huge pages only for programs that ask: they would back the unused parts
     // of each daemon's heap too. Unbound kernel work runs on a CPU that is
     // awake already.
-    "console=ttyAMA0 quiet panic=5 transparent_hugepage=madvise workqueue.power_efficient=1 bk.name=${c.name} bk.port=${c.port}"
+    let line = "console=ttyAMA0 quiet panic=5 transparent_hugepage=madvise workqueue.power_efficient=1 bk.name=${c.name} bk.port=${c.port}"
+    if c.nodes > 1 { line.push(" bk.nodes=${c.nodes} bk.node=${c.node}") }
+    line
 }
 
 /// Reads back what `command_line` wrote.
 pub fn from_command_line(line: str) -> Cluster fails { BadName } {
     let name = ""
     let port: u64 = 0
+    let nodes: u64 = 1
+    let node: u64 = 0
     for word in line.trim().split(" ") {
         if word.starts_with("bk.name=") { name = word[8..].clone() }
         if word.starts_with("bk.port=") { port = std.text.parse_u64(word[8..]) ?? 0 }
+        if word.starts_with("bk.nodes=") { nodes = std.text.parse_u64(word[9..]) ?? 0 }
+        if word.starts_with("bk.node=") { node = std.text.parse_u64(word[8..]) ?? 0 }
     }
     check_name(name)?
     if port == 0 || port > 65535 { fail BadName { why: "the kernel command line has no API port" } }
-    Cluster { name, port }
+    if node >= nodes || nodes > MAX_NODES { fail BadName { why: "the kernel command line has no such node" } }
+    Cluster { name, port, nodes, node }
 }
