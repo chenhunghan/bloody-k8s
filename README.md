@@ -1,6 +1,6 @@
 # blood-k8s
 
-A small Kubernetes for your Mac: the control plane and the node in one
+A small Kubernetes for your Mac: the control plane and a node in one
 microVM, written in [Blood](https://github.com/anomalyco/blood). The goal is
 the lightest Kubernetes distribution there is.
 
@@ -15,8 +15,12 @@ blood-k8s delete
 reachable at 127.0.0.1:8080.
 
 You get Kubernetes v1.36.6 with containerd, DNS, Services and
-NetworkPolicies. There is one node, no load balancer, no storage class and
-no metrics server.
+NetworkPolicies. There is no load balancer, no storage class and no metrics
+server; CSI drivers can be installed.
+
+A cluster has one node. `create --nodes 3` gives it two more, each a VM of its own
+with the same CPUs and memory, for what needs several nodes. The control plane stays
+in the first.
 
 ## How light it is
 
@@ -101,7 +105,8 @@ What keeps it small:
   reads the names from a file that the Kubernetes process writes. A new cluster pulls no
   image.
 - SQLite (through kine) in place of etcd.
-- One node needs no overlay network, leader election or bootstrap tokens.
+- One node needs no overlay network, leader election or bootstrap tokens. Several share
+  a private network, with a plain route to the pods of each.
 - Memory the guest frees goes back to macOS. While the node is idle, PID 1
   also shrinks the page cache to what the node reads back. Freed disk blocks go back every ten minutes.
 

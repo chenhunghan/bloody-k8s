@@ -11,11 +11,12 @@ cd "$(dirname "$0")/.."
 name=$1 part=${2:-full}
 sonobuoy=${SONOBUOY:-sonobuoy}
 KUBECONFIG=$(out/blood-k8s kubeconfig "$name"); export KUBECONFIG
+# Without a --e2e-skip, sonobuoy leaves out the disruptive tests.
 case $part in
   full) select=(--mode certified-conformance) ;;
   parallel) select=(--e2e-focus '\[Conformance\]' --e2e-skip '\[Serial\]|\[Disruptive\]' --plugin-env e2e.E2E_PARALLEL=true) ;;
-  serial) select=(--e2e-focus '\[(Serial|Disruptive)\].*\[Conformance\]|\[Conformance\].*\[(Serial|Disruptive)\]') ;;
-  *) select=(--e2e-focus "$part") ;;
+  serial) select=(--e2e-focus '\[(Serial|Disruptive)\].*\[Conformance\]|\[Conformance\].*\[(Serial|Disruptive)\]' --e2e-skip '') ;;
+  *) select=(--e2e-focus "$part" --e2e-skip '') ;;
 esac
 kubectl -n kube-system rollout status deployment/dns --timeout=120s
 version=$(kubectl version -o json | python3 -c 'import json, sys; print(json.load(sys.stdin)["serverVersion"]["gitVersion"])')
@@ -27,10 +28,15 @@ archive=$("$sonobuoy" retrieve out/conformance | tail -1)
 echo "$part: $(( ($(date +%s) - start) / 60 )) minutes, $archive"
 results=$("$sonobuoy" results "$archive")
 echo "$results"
+# The totals above include the suite's own steps; these are the tests.
 "$sonobuoy" results "$archive" --mode detailed | python3 -c '
 import json, sys
+passed = 0
 for line in sys.stdin:
     try: test = json.loads(line)
     except ValueError: continue
-    if test.get("status") == "failed": print("FAILED:", test.get("name"))'
+    name, status = test.get("name", ""), test.get("status")
+    passed += status == "passed" and "[Conformance]" in name
+    if status == "failed": print("FAILED:", name)
+print("conformance tests passed:", passed)'
 grep -q '^Status: passed' <<< "$results" && grep -q '^Failed: 0' <<< "$results" && ! grep -q '^Passed: 0' <<< "$results"
